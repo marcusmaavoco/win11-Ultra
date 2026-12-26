@@ -5,7 +5,12 @@ New-Item -ItemType Directory -Path $dest -Force | Out-Null
 # Ultra runs as administrator from here, so only administrators may change it
 & icacls.exe $dest /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
 $log = "$dest\Ultra.log"      # the one log of the whole setup
-function Note($t) { Add-Content -LiteralPath $log -Value ('{0:u} {1}' -f (Get-Date), $t) }
+# this is the last first sign-in script: Ultra reads the marker to know they all ran
+Set-Content -LiteralPath "$dest\firstlogon-done" -Value ''
+function Note($t) { Add-Content -LiteralPath $log -Value ('{0:u} {1}' -f (Get-Date), $t) -Encoding UTF8 }
+
+# normally already copied and started during Windows setup (SystemSettings.ps1); this is the fallback
+if ((Test-Path "$dest\Ultra.ps1") -and (Get-ScheduledTask -TaskName 'UltraResume' -ErrorAction SilentlyContinue)) { return }
 
 function Find-Ultra {
     $usb = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object BusType -eq 'USB' |
@@ -52,4 +57,6 @@ if (Test-Path -LiteralPath $cover) {
 Copy-Item -Path (Join-Path $hit.Path '*') -Destination $dest -Recurse -Force
 # media files are often read-only
 Get-ChildItem -LiteralPath $dest -Recurse -File | ForEach-Object { $_.IsReadOnly = $false }
+# on disk before anything else happens: a forced power-off must not leave half-written scripts
+try { Write-VolumeCache -DriveLetter $env:SystemDrive.Substring(0, 1) } catch { Note "Could not flush to disk: $($_.Exception.Message)" }
 Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dest\Ultra.ps1`""

@@ -67,6 +67,18 @@ if (-not $Preview) {
     if (Test-Path $policy) { Set-ItemProperty -Path $policy -Name LockedStartLayout -Value 0 -Type DWord }
 }
 
+# Windows can bring the new Outlook back after sign-in: remove it once more, and its install order
+if (-not $Preview) {
+    try {
+        Get-AppxProvisionedPackage -Online | Where-Object DisplayName -eq 'Microsoft.OutlookForWindows' |
+            Remove-AppxProvisionedPackage -Online -AllUsers | Out-Null
+        Get-AppxPackage -AllUsers -Name 'Microsoft.OutlookForWindows' | Remove-AppxPackage -AllUsers
+        foreach ($queue in 'UScheduler_Oobe', 'UScheduler') {
+            Remove-Item -Path "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\Orchestrator\$queue\OutlookUpdate" -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } catch { "Could not remove Outlook: $($_.Exception.Message)" }
+}
+
 # apps that opened themselves after installing (services and Windows programs are left alone)
 if ($Since -and -not $Preview) {
     $start = New-Object DateTime($Since)

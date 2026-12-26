@@ -20,7 +20,7 @@ $TaskName = 'UltraResume'
 New-Item -ItemType Directory -Path $RunDir -Force | Out-Null
 
 function Add-Log([string[]]$Lines) {
-    if ($Lines) { Add-Content -LiteralPath $LogFile -Value $Lines -Encoding UTF8 }
+    if ($Lines) { Add-Content -LiteralPath $LogFile -Value ($Lines -replace "`0") -Encoding UTF8 }
 }
 function Write-Log([string]$Text) { Add-Log ('{0:u} {1}' -f (Get-Date), $Text) }
 # programs write to their redirected output in the console's code page
@@ -116,19 +116,49 @@ public static class UltraLock {
 
 # ---------- settings and state ----------
 $Settings = Get-Content -LiteralPath (Join-Path $Root 'settings.json') -Raw | ConvertFrom-Json
-$State = @{ results = @{}; attempts = @{}; restarts = 0 }
+# a line for every start, and for a crash before the window is up: without these a failed resume leaves no trace
+Write-Log "Ultra started$(if (Test-Path -LiteralPath $StateFile) { ' again (resuming)' })"
+trap { Write-Log "ERROR at start: $_ $($_.ScriptStackTrace)"; break }
+$Resumed = -not $DryRun -and (Test-Path -LiteralPath $StateFile)
+$State = @{ results = @{}; attempts = @{}; restarts = 0; userOnce = [bool]$DryRun; firstLogon = $false }
 if (Test-Path -LiteralPath $StateFile) {
-    $saved = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json
-    foreach ($p in $saved.results.PSObject.Properties) { $State.results[$p.Name] = $p.Value }
-    foreach ($p in $saved.attempts.PSObject.Properties) { $State.attempts[$p.Name] = $p.Value }
-    $State.restarts = $saved.restarts
+    try {
+        $saved = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($p in $saved.results.PSObject.Properties) { $State.results[$p.Name] = $p.Value }
+        foreach ($p in $saved.attempts.PSObject.Properties) { $State.attempts[$p.Name] = $p.Value }
+        $State.restarts = [int]$saved.restarts
+        if ($saved.userOnce) { $State.userOnce = $true }
+        if ($saved.firstLogon) { $State.firstLogon = $true }
+    } catch { Write-Log "The saved progress was damaged, starting the steps over: $($_.Exception.Message)" }
 }
+# written through to the disk, so that pulling the power cannot leave an empty file
 function Save-State {
     $tmp = "$StateFile.tmp"
-    $State | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tmp -Encoding UTF8
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($State | ConvertTo-Json -Depth 5))
+    $file = [IO.File]::Create($tmp)
+    try { $file.Write($bytes, 0, $bytes.Length); $file.Flush($true) } finally { $file.Dispose() }
     Move-Item -LiteralPath $tmp -Destination $StateFile -Force
 }
+function Sync-Disk {
+    if ($DryRun) { return }
+    try {
+        [Microsoft.Win32.Registry]::CurrentUser.Flush(); [Microsoft.Win32.Registry]::LocalMachine.Flush()
+        Write-VolumeCache -DriveLetter $env:SystemDrive.Substring(0, 1)
+    } catch { Write-Log "Could not flush to disk: $($_.Exception.Message)" }
+}
 
+# The answer file's own account script (dark mode, wallpaper, Explorer restart) is queued as a RunOnce entry,
+# which Windows runs some time after the desktop is up: in the middle of setup. Ultra takes it over.
+$UserOnce = 'C:\Windows\Setup\Scripts\UserOnce.ps1'
+if ($Resumed -and -not (Test-Path (Join-Path $Root 'firstlogon-done')) -and (Test-Path 'C:\Windows\Setup\Scripts\FirstLogon.ps1')) { $State.firstLogon = $true }
+if (-not $DryRun) {
+    $runOnce = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+    $queued = (Get-ItemProperty -Path $runOnce -Name UnattendedSetup -ErrorAction SilentlyContinue).UnattendedSetup
+    if ($queued -match 'UserOnce\.ps1') {
+        $State.userOnce = $true; Save-State
+        Remove-ItemProperty -Path $runOnce -Name UnattendedSetup
+    }
+}
 # ---------- steps ----------
 function New-Step($Id, $Stage, $Name, $Arguments, $Minutes, $Skip, $Exe = 'powershell.exe') {
     [pscustomobject]@{ Id = $Id; Stage = $Stage; Name = $Name; Args = $Arguments; Minutes = $Minutes; Skip = $Skip; Exe = $Exe }
@@ -138,6 +168,15 @@ function PsFile([string]$Path, [string]$Extra = '') { "-NoProfile -ExecutionPoli
 $Steps = New-Object Collections.ArrayList
 if ($Settings.restorePoint) {
     [void]$Steps.Add((New-Step 'restore' 'Safety' 'Registry backup and restore point' (PsFile "$Root\Steps\RestorePoint.ps1") 15 $null))
+}
+
+$FirstLogon = 'C:\Windows\Setup\Scripts\FirstLogon.ps1'
+$FirstLogonDone = Join-Path $Root 'firstlogon-done'     # written by Launcher.ps1, the last of those scripts
+if ($State.firstLogon) {
+    [void]$Steps.Add((New-Step 'firstlogon' 'Windows' 'Finish first sign-in scripts' (PsFile $FirstLogon) 20 $null))
+}
+if ($State.userOnce) {
+    [void]$Steps.Add((New-Step 'useronce' 'Windows' 'Account settings (dark mode)' (PsFile $UserOnce) 10 $null))
 }
 
 $w11 = "$Root\Debloat\Win11Debloat\Win11Debloat.ps1"
@@ -348,6 +387,13 @@ function Disable-SignIn {
 }
 function Unregister-Resume {
     if ($DryRun) { return }
+    Set-Content -LiteralPath "$Root\done" -Value '' -ErrorAction SilentlyContinue
+    # the black screen was also put into the profile new accounts are copied from
+    foreach ($line in 'load HKU\UltraDefault C:\Users\Default\NTUSER.DAT',
+                      'delete "HKU\UltraDefault\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" /v Shell /f',
+                      'unload HKU\UltraDefault') {
+        Start-Process reg.exe -ArgumentList $line -WindowStyle Hidden -Wait
+    }
     Disable-SignIn
     Disable-Shell
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
@@ -377,7 +423,7 @@ function Restart-Desktop {
 # success or failure, the window closes at once; the log has the details
 function Complete-Run([string]$Message) {
     $Run.phase = 'finished'; $Run.canClose = $true
-    Unregister-Resume; Restart-Desktop; Disable-Lock
+    Restart-Desktop; Unregister-Resume; Disable-Lock
     $all = @($State.results.Values)
     $summary = 'Done: {0}   Partly: {1}   Failed: {2}   Skipped: {3}' -f `
         @($all | Where-Object result -eq 'Done').Count, @($all | Where-Object result -eq 'Partly').Count,
@@ -454,6 +500,7 @@ function Complete-Step {
     $s = $Run.step; $code = $Run.proc.ExitCode; $Run.proc = $null
     Close-Output
     $last = $Run.last
+    if ($s.Id -eq 'firstlogon') { Register-Resume }
     switch ($code) {
         0 { Set-Result $s.Id 'Done' $last }
         2 { Set-Result $s.Id 'Partly' $last }
@@ -503,7 +550,7 @@ function Show-Progress {
             if ($Run.startAt) {
                 $left = [int][Math]::Ceiling(($Run.startAt - (Get-Date)).TotalSeconds)
                 if ($left -gt 0) { $View.status = "Starting in $left s"; $Form.Invalidate() }
-                else { Save-DesktopList; Enable-Shell; $Run.phase = 'run' }
+                else { Save-DesktopList; Register-Resume; $Run.phase = 'run' }
                 return
             }
             if (((Get-Date) - $Run.lastPoll).TotalSeconds -lt $(if ($DryRun) { 0 } else { 5 })) { return }
@@ -511,7 +558,8 @@ function Show-Progress {
             $View.status = 'Waiting for Windows sign-in scripts to finish...'; $Form.Invalidate()
             if (Test-SchneegansBusy) { $Run.quiet = 0 } else { $Run.quiet++ }
             $late = ((Get-Date) - $Run.waitStart).TotalMinutes -gt $Settings.waitForSetupScriptsMinutes
-            if ($Run.quiet -ge 3 -or $late) { $Run.startAt = (Get-Date).AddSeconds(5) }
+            $needed = if ($DryRun -or (Test-Path -LiteralPath $FirstLogonDone)) { 2 } else { 12 }
+            if ($Run.quiet -ge $needed -or $late) { $Run.startAt = (Get-Date).AddSeconds(5) }
         }
         'run' {
             if ($Run.proc) {
@@ -558,8 +606,12 @@ try {
     foreach ($s in $Steps) {
         if ($State.results.ContainsKey($s.Id)) { Show-Result $s.Id $State.results[$s.Id].result $State.results[$s.Id].detail }
     }
+    Save-State
     Register-Resume
-    if ($State.results.Count) { Enable-Shell; $Run.phase = 'run' }
+    Enable-Shell
+    Sync-Disk
+    # resuming: no waiting and no countdown
+    if ($Resumed) { Save-DesktopList; $Run.phase = 'run' }
     $Form.Add_Shown({ Enable-Lock; $Form.Activate(); $Timer.Start() })
     [Windows.Forms.Application]::Run($Form)
 } finally {

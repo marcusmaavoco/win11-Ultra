@@ -105,6 +105,43 @@ if ($User.Count) {
     }
 }
 
+# ---- Ultra takes over from the very first sign-in ----
+# Done here, before any account exists, so nothing that happens at sign-in can get in first or cut it off:
+# the files are copied, a sign-in task is registered, and new profiles start with a black screen instead of
+# the desktop. Ultra removes all of this again when it is done.
+function Install-Ultra {
+    $media = foreach ($d in [IO.DriveInfo]::GetDrives()) {
+        if (-not $d.IsReady -or $d.Name -eq "$env:SystemDrive\" -or $d.DriveType -eq 'Network') { continue }
+        foreach ($path in "$($d.Name)Ultra", "$($d.Name)Ultra\Ultra") {
+            if ((Test-Path "$path\Ultra.ps1") -and (Test-Path "$path\settings.json")) { $path }
+        }
+    }
+    $source = $media | Select-Object -First 1
+    if (-not $source) { Note 'Ultra not found on the media during setup; the first sign-in script will look again'; return }
+
+    $dest = "$env:SystemDrive\tmp\Ultra"
+    New-Item -ItemType Directory -Path $dest -Force | Out-Null
+    & icacls.exe $dest /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    Copy-Item -Path "$source\*" -Destination $dest -Recurse -Force
+    Get-ChildItem -LiteralPath $dest -Recurse -File | ForEach-Object { $_.IsReadOnly = $false }
+
+    Register-ScheduledTask -TaskName 'UltraResume' -Force `
+        -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dest\Ultra.ps1`"") `
+        -Trigger (New-ScheduledTaskTrigger -AtLogOn) `
+        -Principal (New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-544' -RunLevel Highest) `
+        -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4 -ExecutionTimeLimit ([TimeSpan]::Zero)) | Out-Null
+
+    & reg.exe load HKU\UltraDefault C:\Users\Default\NTUSER.DAT | Out-Null
+    if ($LASTEXITCODE -ne 0) { Note 'FAIL  could not open the default profile for the black screen'; return }
+    & reg.exe add 'HKU\UltraDefault\Software\Microsoft\Windows NT\CurrentVersion\Winlogon' /v Shell /t REG_SZ /f `
+        /d "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $dest\Cover.ps1 -AsShell" | Out-Null
+    & reg.exe unload HKU\UltraDefault | Out-Null
+    try { Write-VolumeCache -DriveLetter $env:SystemDrive.Substring(0, 1) } catch { }
+    Note "OK    Ultra installed from $source"
+    Add-Content -LiteralPath "$dest\Ultra.log" -Encoding UTF8 -Value ('{0:u} Installed during Windows setup from {1}' -f (Get-Date), $source)
+}
+if (-not $TestRoot) { try { Install-Ultra } catch { Note "FAIL  Ultra takeover: $($_.Exception.Message)" } }
+
 # have Windows run the sign-in part once for every user (Active Setup)
 if ($AtSignIn.Count -and -not $test) {
     $copy = 'C:\Windows\Setup\Scripts\UltraSettings.ps1'
