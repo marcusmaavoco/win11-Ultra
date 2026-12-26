@@ -36,6 +36,13 @@ if (-not $version) {
     $version = Test-Winget
 }
 if (-not $version) { 'winget could not be set up; apps will use GitHub or your own files'; exit 1 }
+# winget's default downloader (Delivery Optimization) can crawl for minutes: use plain Windows downloads
+$settings = "$env:LOCALAPPDATA\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\settings.json"
+try {
+    New-Item -ItemType Directory -Path (Split-Path $settings) -Force | Out-Null
+    if (Test-Path -LiteralPath $settings) { Copy-Item -LiteralPath $settings -Destination "$settings.before-ultra" -Force }
+    Set-Content -LiteralPath $settings -Value '{ "network": { "downloader": "wininet" } }' -Encoding ASCII
+} catch { "Could not set the winget downloader: $($_.Exception.Message)" }
 & $winget source update --disable-interactivity | Out-Null
 "winget $version is ready"
 exit 0

@@ -40,7 +40,7 @@ function Install-WithWinget($Id, $Source) {
     $common = "--id `"$Id`" -e --source $Source --accept-source-agreements --disable-interactivity"
     if ($app.arch) { $common += " --architecture $($app.arch)" }
     if ($Check) { return Invoke-Program $winget "show $common" 3 }
-    $extra = '--silent --accept-package-agreements'
+    $extra = '--silent --accept-package-agreements --verbose-logs'
     if ($app.scope -and $Source -eq 'winget') { $extra += " --scope $($app.scope)" }
     if ($app.override -and $Source -eq 'winget') { $extra += " --override `"$($app.override)`"" }
     $code = Invoke-Program $winget "install $common $extra"
@@ -134,6 +134,7 @@ function Stop-Guard([bool]$Installed) {
 }
 Start-Guard
 
+$timer = [Diagnostics.Stopwatch]::StartNew()
 $failed = @()
 foreach ($s in $sources) {
     Write-Host "Trying $($s.Label)..."
@@ -142,7 +143,7 @@ foreach ($s in $sources) {
         if ($code -in 0, 1638) { $result = 0 } elseif ($code -in 3010, 1641) { $result = 3010 }
         else { throw "exit code $code" }
         if ($Check) { "OK    $($s.Label)"; continue }
-        "Installed from $($s.Label)$(if ($failed) { " (after: $($failed -join '; '))" })"
+        "Installed from $($s.Label) in $([int]$timer.Elapsed.TotalSeconds) s$(if ($failed) { " (after: $($failed -join '; '))" })"
         Stop-Guard $true
         exit $result
     } catch {

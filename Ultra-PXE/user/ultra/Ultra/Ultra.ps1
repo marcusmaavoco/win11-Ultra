@@ -47,6 +47,35 @@ public static class UltraLock {
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("kernel32.dll", CharSet = CharSet.Auto)] static extern IntPtr GetModuleHandle(string name);
     [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Auto)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr pid);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool attach);
+    [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+
+    // taskbars of all screens; Explorer creates new ones when it restarts, so this is repeated
+    public static void Taskbar(bool show) {
+        foreach (string cls in new[] { "Shell_TrayWnd", "Shell_SecondaryTrayWnd" }) {
+            IntPtr h = IntPtr.Zero;
+            while ((h = FindWindowEx(IntPtr.Zero, h, cls, null)) != IntPtr.Zero) ShowWindow(h, show ? 5 : 0);
+        }
+    }
+    // put the window on top and take the focus back, which also closes an open Start menu
+    public static void Front(IntPtr window) {
+        SetWindowPos(window, (IntPtr)(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040);
+        IntPtr current = GetForegroundWindow();
+        if (current == window) return;
+        uint other = GetWindowThreadProcessId(current, IntPtr.Zero), me = GetCurrentThreadId();
+        // Windows only lets a process take the focus after input of its own: tap Alt
+        keybd_event(0x12, 0, 0, UIntPtr.Zero); keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        if (other != me) AttachThreadInput(me, other, true);
+        SetForegroundWindow(window);
+        if (other != me) AttachThreadInput(me, other, false);
+    }
     static IntPtr hook = IntPtr.Zero;
     static Proc proc = Callback;
     public static bool UnlockRequested;
@@ -115,7 +144,10 @@ if ($Settings.win11Debloat) {
         try {
             $c = Get-Content -LiteralPath $w11cfg -Raw | ConvertFrom-Json
             # who it applies to is decided here, not by what was picked when the config was exported
-            foreach ($d in @($c.Deployment)) { if ($d.Name -eq 'UserSelectionIndex') { $d.Value = 0 } }
+            foreach ($d in @($c.Deployment)) {
+                if ($d.Name -eq 'UserSelectionIndex') { $d.Value = 0 }
+                if ($d.Name -eq 'RestartExplorer') { $d.Value = $false }
+            }
             $keep = @($c.Deployment | Where-Object Name -in 'SkipRegistryBackup', 'RestartExplorer')
             # Windows features need a restart, so they are held back for the last step
             $features = @($c.Tweaks | Where-Object { $_.Value -and $_.Name -in $featureNames })
@@ -233,6 +265,7 @@ function Enable-Lock {
 function Disable-Lock {
     if ($DryRun) { return }
     [UltraLock]::Off()
+    [UltraLock]::Taskbar($true)
     Remove-ItemProperty -Path $PolicyKey -Name DisableTaskMgr -ErrorAction SilentlyContinue
     [void][UltraLock]::SetThreadExecutionState([uint32]2147483648)
     $Form.TopMost = $false
@@ -267,6 +300,10 @@ function Stop-Child {
 function Complete-Run([string]$Message) {
     $Run.phase = 'finished'; $Run.canClose = $true
     Unregister-Resume; Disable-Lock
+    if (-not $DryRun) {
+        $wingetLogs = "$env:LOCALAPPDATA\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir"
+        Copy-Item -LiteralPath $wingetLogs -Destination "$LogDir\winget" -Recurse -Force -ErrorAction SilentlyContinue
+    }
     $all = @($State.results.Values)
     $Title.Text = $Message
     $Status.Text = 'Done: {0}   Partly: {1}   Failed: {2}   Skipped: {3}      Logs: {4}' -f `
@@ -302,7 +339,7 @@ function Complete-Step {
     $s = $Run.step; $code = $Run.proc.ExitCode; $Run.proc = $null
     $safe = $s.Id -replace '[^\w.-]', '_'
     $last = Get-Content "$LogDir\$safe.out.log", "$LogDir\$safe.err.log" -ErrorAction SilentlyContinue |
-        Where-Object { $_.Trim() } | Select-Object -Last 1
+        Where-Object { $_.Trim() -and $_ -notmatch 'Transcript (started|stopped)|^\*+$' } | Select-Object -Last 1
     switch ($code) {
         0 { Set-Result $s.Id 'Done' $last }
         2 { Set-Result $s.Id 'Partly' $last }
@@ -328,7 +365,7 @@ function Invoke-Tick {
         if ([UltraLock]::UnlockRequested) {
             Stop-Child; Complete-Run 'Stopped with the unlock keys. Some steps did not run.'; return
         }
-        if ($Settings.lockScreen) { $Form.Activate() }
+        if ($Settings.lockScreen) { [UltraLock]::Taskbar($false); [UltraLock]::Front($Form.Handle) }
     }
     switch ($Run.phase) {
         'wait' {
