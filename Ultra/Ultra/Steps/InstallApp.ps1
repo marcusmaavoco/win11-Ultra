@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$Name,
     [switch]$Check,                                    # only report which sources resolve, install nothing
-    [string]$AppsDir
+    [string]$AppsDir,
+    [switch]$Member                                    # one app out of a group (ArtCraft)
 )
 # Tries GitHub release -> winget library -> Microsoft Store -> your own file in Apps\Installers.
 # Every line printed is shown live in the setup window, so each one is written for a person.
@@ -11,8 +12,28 @@ $ErrorActionPreference = 'Stop'
 if (-not $AppsDir) { $AppsDir = Join-Path $PSScriptRoot '..\Apps' }
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $app = Get-Content -LiteralPath "$AppsDir\apps.json" -Raw | ConvertFrom-Json | ForEach-Object { $_ } |
+    ForEach-Object { if ($Member) { $_.group } else { $_; $_.group } } |
     Where-Object name -eq $Name | Select-Object -First 1
 if (-not $app) { "$Name is not in apps.json"; exit 1 }
+
+# a group (ArtCraft) is one row in the window: install its apps one after another
+if ($app.group) {
+    $n = 0; $failed = @(); $restart = $false
+    foreach ($one in $app.group) {
+        $n++
+        $prefix = "[$n/$($app.group.Count)] $($one.name)"
+        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Name', $one.name, '-AppsDir', $AppsDir, '-Member')
+        if ($Check) { $arguments += '-Check' }
+        & powershell.exe @arguments | ForEach-Object { Write-Host "${prefix}: $_" }
+        if ($LASTEXITCODE -eq 3010) { $restart = $true } elseif ($LASTEXITCODE -ne 0) { $failed += $one.name }
+    }
+    $done = $app.group.Count - $failed.Count
+    "$done of $($app.group.Count) $Name apps installed$(if ($failed) { ". Failed: $($failed -join ', ')" })"
+    if (-not $done) { exit 1 }
+    if ($failed) { exit 2 }
+    if ($restart) { exit 3010 }
+    exit 0
+}
 
 $times = New-Object Collections.ArrayList     # "download 12 s", "install 26 s"
 function Format-Seconds($Watch) { "$([int]$Watch.Elapsed.TotalSeconds) s" }

@@ -227,7 +227,7 @@
 						<DisplayName></DisplayName>
 						<Group>Administrators</Group>
 						<Password>
-							<Value></Value>
+							<Value>qwerty</Value>
 							<PlainText>true</PlainText>
 						</Password>
 					</LocalAccount>
@@ -238,7 +238,7 @@
 				<Enabled>true</Enabled>
 				<LogonCount>1</LogonCount>
 				<Password>
-					<Value></Value>
+					<Value>qwerty</Value>
 					<PlainText>true</PlainText>
 				</Password>
 			</AutoLogon>
@@ -1233,12 +1233,26 @@ param(
 # One line each:  @{ Key = 'path under the hive'; Name = 'value'; Type = 'DWord'; Value = 0 }
 # Type is DWord, QWord, String, ExpandString, MultiString or Binary. Name = '' sets the key's default value.
 $Machine = @(   # HKEY_LOCAL_MACHINE
+    # Start menu without the Recommended section (Windows does not honor this on every edition)
+    @{ Key = 'SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'HideRecommendedSection'; Type = 'DWord'; Value = 1 }
+    # no default taskbar pins (Edge, Store, Outlook, File Explorer): Ultra unlocks this again when it is done
+    @{ Key = 'SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'StartLayoutFile'; Type = 'ExpandString'; Value = 'C:\Windows\Setup\Scripts\TaskbarLayout.xml' }
+    @{ Key = 'SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'LockedStartLayout'; Type = 'DWord'; Value = 1 }
     # @{ Key = 'SYSTEM\CurrentControlSet\Control\FileSystem'; Name = 'LongPathsEnabled'; Type = 'DWord'; Value = 1 }
 )
 $User = @(      # HKEY_CURRENT_USER
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Start'; Name = 'AllAppsViewMode'; Type = 'DWord'; Value = 0 }        # category
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Start'; Name = 'ShowRecentList'; Type = 'DWord'; Value = 0 }         # recently added apps
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Start'; Name = 'ShowFrequentList'; Type = 'DWord'; Value = 0 }       # most used apps
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_TrackDocs'; Type = 'DWord'; Value = 0 }            # recent files
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_IrisRecommendations'; Type = 'DWord'; Value = 0 }  # tips and promotions
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_RecoPersonalizedSites'; Type = 'DWord'; Value = 0 } # websites
     # @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'HideFileExt'; Type = 'DWord'; Value = 0 }
 )
 $AtSignIn = @(  # HKEY_CURRENT_USER, set again as the user
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Start'; Name = 'AllAppsViewMode'; Type = 'DWord'; Value = 0 }
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Start'; Name = 'ShowRecentList'; Type = 'DWord'; Value = 0 }
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_TrackDocs'; Type = 'DWord'; Value = 0 }
     # @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Search'; Name = 'SearchboxTaskbarMode'; Type = 'DWord'; Value = 0 }
 )
 # ==================================
@@ -1273,6 +1287,23 @@ if ($UserOnly) {
     $hive = if ($test) { "$test\SignIn" } else { 'HKEY_CURRENT_USER' }
     Set-List $hive $AtSignIn
     return
+}
+
+# an empty taskbar layout; the one entry points nowhere on purpose, an empty list is not accepted
+if (-not $TestRoot) {
+    New-Item -ItemType Directory -Path 'C:\Windows\Setup\Scripts' -Force | Out-Null
+    Set-Content -LiteralPath 'C:\Windows\Setup\Scripts\TaskbarLayout.xml' -Encoding UTF8 -Value @"
+&lt;?xml version="1.0" encoding="utf-8"?&gt;
+&lt;LayoutModificationTemplate xmlns="http://schemas.microsoft.com/Start/2014/LayoutModification" xmlns:defaultlayout="http://schemas.microsoft.com/Start/2014/FullDefaultLayout" xmlns:start="http://schemas.microsoft.com/Start/2014/StartLayout" xmlns:taskbar="http://schemas.microsoft.com/Start/2014/TaskbarLayout" Version="1"&gt;
+  &lt;CustomTaskbarLayoutCollection PinListPlacement="Replace"&gt;
+    &lt;defaultlayout:TaskbarLayout&gt;
+      &lt;taskbar:TaskbarPinList&gt;
+        &lt;taskbar:DesktopApp DesktopApplicationLinkPath="#leaveempty" /&gt;
+      &lt;/taskbar:TaskbarPinList&gt;
+    &lt;/defaultlayout:TaskbarLayout&gt;
+  &lt;/CustomTaskbarLayoutCollection&gt;
+&lt;/LayoutModificationTemplate&gt;
+"@
 }
 
 # whole PC
@@ -1310,8 +1341,11 @@ if ($AtSignIn.Count -and -not $test) {
 		<File path="C:\Windows\Setup\Scripts\unattend-02.ps1">
 # Paste into Schneegans as the LAST "first logon" custom script (PowerShell).
 # Finds Ultra.ps1 on the install media or add-on media, copies the folder to C:, starts it hidden.
-$dest = 'C:\Windows\Setup\Scripts\Ultra'
-$log = 'C:\Windows\Setup\Scripts\Ultra-launcher.log'
+$dest = "$env:SystemDrive\tmp\Ultra"
+New-Item -ItemType Directory -Path $dest -Force | Out-Null
+# Ultra runs as administrator from here, so only administrators may change it
+&amp; icacls.exe $dest /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+$log = "$dest\Ultra.log"      # the one log of the whole setup
 function Note($t) { Add-Content -LiteralPath $log -Value ('{0:u} {1}' -f (Get-Date), $t) }
 
 function Find-Ultra {
@@ -1354,9 +1388,8 @@ Note "Using $($hit.Path)"
 # black screen while the files are copied and Ultra starts
 $cover = Join-Path $hit.Path 'Cover.ps1'
 if (Test-Path -LiteralPath $cover) {
-    Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$cover`""
+    Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$cover`" -Heartbeat `"$dest\alive`""
 }
-New-Item -ItemType Directory -Path $dest -Force | Out-Null
 Copy-Item -Path (Join-Path $hit.Path '*') -Destination $dest -Recurse -Force
 # media files are often read-only
 Get-ChildItem -LiteralPath $dest -Recurse -File | ForEach-Object { $_.IsReadOnly = $false }

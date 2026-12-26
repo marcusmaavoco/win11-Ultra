@@ -2,7 +2,7 @@ name: Build Ultra.iso
 
 # A small add-on ISO: autounattend.xml + the Ultra folder. Attach it next to the Windows ISO.
 # Large installers are not in the repository: add them to Ultra/Apps/Installers yourself.
-# The account password is empty unless the repository secret ULTRA_PASSWORD is set.
+# The account password is qwerty unless the repository secret ULTRA_PASSWORD is set.
 on:
   push:
     branches: [main]
@@ -39,8 +39,14 @@ jobs:
           xml = open('autounattend.template.xml', encoding='utf-8', newline='').read()
           password = os.environ.get('ULTRA_PASSWORD', '')
           if password:
-              xml = re.sub(r'(<Password>\s*<Value>)(</Value>)',
+              xml = re.sub(r'(<Password>\s*<Value>)qwerty(</Value>)',
                            lambda m: m[1] + escape(password) + m[2], xml)
+              # Ultra uses it to keep signing in across restarts
+              import json
+              path = 'iso/Ultra/settings.json'
+              settings = json.load(open(path, encoding='utf-8-sig'))
+              settings['password'] = password
+              json.dump(settings, open(path, 'w', encoding='utf-8'), indent=2)
           open('iso/autounattend.xml', 'w', encoding='utf-8', newline='').write(xml)
           PY
 
@@ -52,7 +58,7 @@ jobs:
           isoinfo -J -i Ultra.iso -f > list.txt
           echo "files: $(wc -l < list.txt)"
           for f in /autounattend.xml /Ultra/Ultra.ps1 /Ultra/settings.json /Ultra/Apps/apps.json \
-                   /Ultra/Cover.ps1 /Ultra/Steps/InstallApp.ps1 /Ultra/Debloat/Win11Debloat-Config.json \
+                   /Ultra/Cover.ps1 /Ultra/Steps/InstallApp.ps1 /Ultra/Steps/AutoLogon.ps1 /Ultra/Steps/Cleanup.ps1 /Ultra/Debloat/Win11Debloat-Config.json \
                    /Ultra/Debloat/Win11Debloat/Win11Debloat.ps1; do
             grep -qxF "$f" list.txt || { echo "missing: $f"; exit 1; }
             echo "ok: $f"

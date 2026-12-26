@@ -41,8 +41,13 @@ $settings = "$env:LOCALAPPDATA\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8b
 try {
     New-Item -ItemType Directory -Path (Split-Path $settings) -Force | Out-Null
     if (Test-Path -LiteralPath $settings) { Copy-Item -LiteralPath $settings -Destination "$settings.before-ultra" -Force }
-    Set-Content -LiteralPath $settings -Value '{ "network": { "downloader": "wininet" } }' -Encoding ASCII
+    Set-Content -LiteralPath $settings -Value '{ "network": { "downloader": "wininet" }, "telemetry": { "disable": true } }' -Encoding ASCII
 } catch { "Could not set the winget downloader: $($_.Exception.Message)" }
+'Updating the winget package list (once, for all apps)...'
 & $winget source update --disable-interactivity | Out-Null
+# the list is fresh now: stop winget from checking it again before every app
+if ($LASTEXITCODE -eq 0) {
+    try { Set-Content -LiteralPath $settings -Value '{ "network": { "downloader": "wininet" }, "telemetry": { "disable": true }, "source": { "autoUpdateIntervalInMinutes": 0 } }' -Encoding ASCII } catch { }
+}
 "winget $version is ready"
 exit 0

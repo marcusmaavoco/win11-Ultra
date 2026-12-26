@@ -1,7 +1,10 @@
 # Paste into Schneegans as the LAST "first logon" custom script (PowerShell).
 # Finds Ultra.ps1 on the install media or add-on media, copies the folder to C:, starts it hidden.
-$dest = 'C:\Windows\Setup\Scripts\Ultra'
-$log = 'C:\Windows\Setup\Scripts\Ultra-launcher.log'
+$dest = "$env:SystemDrive\tmp\Ultra"
+New-Item -ItemType Directory -Path $dest -Force | Out-Null
+# Ultra runs as administrator from here, so only administrators may change it
+& icacls.exe $dest /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+$log = "$dest\Ultra.log"      # the one log of the whole setup
 function Note($t) { Add-Content -LiteralPath $log -Value ('{0:u} {1}' -f (Get-Date), $t) }
 
 function Find-Ultra {
@@ -44,9 +47,8 @@ Note "Using $($hit.Path)"
 # black screen while the files are copied and Ultra starts
 $cover = Join-Path $hit.Path 'Cover.ps1'
 if (Test-Path -LiteralPath $cover) {
-    Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$cover`""
+    Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$cover`" -Heartbeat `"$dest\alive`""
 }
-New-Item -ItemType Directory -Path $dest -Force | Out-Null
 Copy-Item -Path (Join-Path $hit.Path '*') -Destination $dest -Recurse -Force
 # media files are often read-only
 Get-ChildItem -LiteralPath $dest -Recurse -File | ForEach-Object { $_.IsReadOnly = $false }

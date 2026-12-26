@@ -1,6 +1,6 @@
 param(
     [switch]$AsShell,       # standing in for Explorer after a restart, until Ultra hands the desktop back
-    [string]$Heartbeat = 'C:\Windows\Setup\Scripts\Ultra\alive',   # Ultra touches this while it runs
+    [string]$Heartbeat,   # Ultra touches this while it runs; default: next to this script
     [string]$ShellKey = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon',
     [string]$Explorer = 'explorer.exe',
     [int]$TimeoutSeconds = 0,
@@ -10,6 +10,7 @@ param(
 #   without -AsShell: covers the first sign-in until Ultra's window is up
 #   with -AsShell:    is the whole desktop; if Ultra does not show up or stops, Explorer comes back
 $ErrorActionPreference = 'Stop'
+if (-not $Heartbeat) { $Heartbeat = Join-Path $PSScriptRoot 'alive' }
 if (-not $TimeoutSeconds) { $TimeoutSeconds = if ($AsShell) { 120 } else { 300 } }
 $started = Get-Date
 

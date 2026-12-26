@@ -1,0 +1,74 @@
+name: Build Ultra-PXE.zip
+
+# The files for iVentoy: unzip into the iVentoy folder, so that they land in its "user" folder.
+# Large installers are not in the repository: add them to user/ultra/Ultra/Apps/Installers and zip again.
+# The account password is qwerty unless the repository secret ULTRA_PASSWORD is set.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Ultra-PXE/**'
+      - 'autounattend-pxe.template.xml'
+      - '.github/workflows/build-pxe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write       # needed to create the release
+
+jobs:
+  pxe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Put the files together
+        env:
+          ULTRA_PASSWORD: ${{ secrets.ULTRA_PASSWORD }}
+        run: |
+          mkdir -p out/user/scripts out/user/ultra
+          cp -r Ultra-PXE/user/ultra/Ultra out/user/ultra/Ultra
+          python3 - <<'PY'
+          import json, os, re
+          from xml.sax.saxutils import escape
+          xml = open('autounattend-pxe.template.xml', encoding='utf-8', newline='').read()
+          password = os.environ.get('ULTRA_PASSWORD', '')
+          if password:
+              xml = re.sub(r'(<Password>\s*<Value>)qwerty(</Value>)',
+                           lambda m: m[1] + escape(password) + m[2], xml)
+              path = 'out/user/ultra/Ultra/settings.json'
+              settings = json.load(open(path, encoding='utf-8-sig'))
+              settings['password'] = password
+              json.dump(settings, open(path, 'w', encoding='utf-8'), indent=2)
+          open('out/user/scripts/autounattend.xml', 'w', encoding='utf-8', newline='').write(xml)
+          PY
+          (cd out/user/ultra && zip -qr Ultra.zip Ultra)
+
+      - name: Zip it
+        run: (cd out && zip -qr ../Ultra-PXE.zip user)
+
+      - name: Check what is in the zip
+        run: |
+          unzip -Z1 Ultra-PXE.zip > list.txt
+          echo "files: $(wc -l < list.txt)"
+          for f in user/scripts/autounattend.xml user/ultra/Ultra.zip user/ultra/Ultra/Cover.ps1 \
+                   user/ultra/Ultra/Ultra.ps1 user/ultra/Ultra/settings.json user/ultra/Ultra/Apps/apps.json \
+                   user/ultra/Ultra/Steps/AutoLogon.ps1 user/ultra/Ultra/Steps/Cleanup.ps1 \
+                   user/ultra/Ultra/Debloat/Win11Debloat-Config.json; do
+            grep -qxF "$f" list.txt || { echo "missing: $f"; exit 1; }
+            echo "ok: $f"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: Ultra-PXE.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Publish a release with the zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "pxe-${{ github.run_number }}" Ultra-PXE.zip \
+            --target "$GITHUB_SHA" \
+            --title "Ultra-PXE.zip build ${{ github.run_number }}" \
+            --notes "Unzip into the iVentoy folder. Large installers are not included."

@@ -3,9 +3,22 @@
 $pxeServer = '$$VT_SERVER_IP$$'   # iVentoy fills these in at boot
 $pxePort = '$$VT_HTTP_PORT$$'
 $pxeHash = ''   # optional SHA256 of Ultra.zip
-$dest = 'C:\Windows\Setup\Scripts\Ultra'
-$log = 'C:\Windows\Setup\Scripts\Ultra-launcher.log'
+$dest = "$env:SystemDrive\tmp\Ultra"
+New-Item -ItemType Directory -Path $dest -Force | Out-Null
+# Ultra runs as administrator from here, so only administrators may change it
+& icacls.exe $dest /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+$log = "$dest\Ultra.log"      # the one log of the whole setup
 function Note($t) { Add-Content -LiteralPath $log -Value ('{0:u} {1}' -f (Get-Date), $t) }
+
+# black screen while Ultra.zip is downloaded and unpacked: the cover script is small and comes first
+function Start-CoverFromServer {
+    if (-not $pxeServer -or $pxeServer.StartsWith('$')) { return }
+    try {
+        $cover = Join-Path $dest 'Cover.ps1'
+        Invoke-WebRequest -Uri "http://${pxeServer}:$pxePort/user/ultra/Ultra/Cover.ps1" -OutFile $cover -UseBasicParsing -TimeoutSec 30
+        Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$cover`" -Heartbeat `"$dest\alive`""
+    } catch { Note "No black screen: $($_.Exception.Message)" }
+}
 
 function Get-UltraFromServer {
     # iVentoy replaces the placeholders at boot; if it did not, there is no address to use
@@ -26,6 +39,7 @@ function Get-UltraFromServer {
     } catch { Note "Download from $url failed: $($_.Exception.Message)" }
 }
 
+Start-CoverFromServer
 $hit = $null
 for ($i = 0; $i -lt 12 -and -not $hit; $i++) {
     $hit = Get-UltraFromServer
@@ -38,6 +52,5 @@ if (-not $hit) {
     return
 }
 Note "Using $($hit.Path)"
-New-Item -ItemType Directory -Path $dest -Force | Out-Null
 Copy-Item -Path (Join-Path $hit.Path '*') -Destination $dest -Recurse -Force
 Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dest\Ultra.ps1`""

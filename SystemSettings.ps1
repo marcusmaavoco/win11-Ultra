@@ -11,12 +11,26 @@ param(
 # One line each:  @{ Key = 'path under the hive'; Name = 'value'; Type = 'DWord'; Value = 0 }
 # Type is DWord, QWord, String, ExpandString, MultiString or Binary. Name = '' sets the key's default value.
 $Machine = @(   # HKEY_LOCAL_MACHINE
+    # Start menu without the Recommended section (Windows does not honor this on every edition)
+    @{ Key = 'SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'HideRecommendedSection'; Type = 'DWord'; Value = 1 }
+    # no default taskbar pins (Edge, Store, Outlook, File Explorer): Ultra unlocks this again when it is done
+    @{ Key = 'SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'StartLayoutFile'; Type = 'ExpandString'; Value = 'C:\Windows\Setup\Scripts\TaskbarLayout.xml' }
+    @{ Key = 'SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'LockedStartLayout'; Type = 'DWord'; Value = 1 }
     # @{ Key = 'SYSTEM\CurrentControlSet\Control\FileSystem'; Name = 'LongPathsEnabled'; Type = 'DWord'; Value = 1 }
 )
 $User = @(      # HKEY_CURRENT_USER
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Start'; Name = 'AllAppsViewMode'; Type = 'DWord'; Value = 0 }        # category
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Start'; Name = 'ShowRecentList'; Type = 'DWord'; Value = 0 }         # recently added apps
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Start'; Name = 'ShowFrequentList'; Type = 'DWord'; Value = 0 }       # most used apps
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_TrackDocs'; Type = 'DWord'; Value = 0 }            # recent files
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_IrisRecommendations'; Type = 'DWord'; Value = 0 }  # tips and promotions
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_RecoPersonalizedSites'; Type = 'DWord'; Value = 0 } # websites
     # @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'HideFileExt'; Type = 'DWord'; Value = 0 }
 )
 $AtSignIn = @(  # HKEY_CURRENT_USER, set again as the user
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Start'; Name = 'AllAppsViewMode'; Type = 'DWord'; Value = 0 }
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Start'; Name = 'ShowRecentList'; Type = 'DWord'; Value = 0 }
+    @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_TrackDocs'; Type = 'DWord'; Value = 0 }
     # @{ Key = 'Software\Microsoft\Windows\CurrentVersion\Search'; Name = 'SearchboxTaskbarMode'; Type = 'DWord'; Value = 0 }
 )
 # ==================================
@@ -51,6 +65,23 @@ if ($UserOnly) {
     $hive = if ($test) { "$test\SignIn" } else { 'HKEY_CURRENT_USER' }
     Set-List $hive $AtSignIn
     return
+}
+
+# an empty taskbar layout; the one entry points nowhere on purpose, an empty list is not accepted
+if (-not $TestRoot) {
+    New-Item -ItemType Directory -Path 'C:\Windows\Setup\Scripts' -Force | Out-Null
+    Set-Content -LiteralPath 'C:\Windows\Setup\Scripts\TaskbarLayout.xml' -Encoding UTF8 -Value @"
+<?xml version="1.0" encoding="utf-8"?>
+<LayoutModificationTemplate xmlns="http://schemas.microsoft.com/Start/2014/LayoutModification" xmlns:defaultlayout="http://schemas.microsoft.com/Start/2014/FullDefaultLayout" xmlns:start="http://schemas.microsoft.com/Start/2014/StartLayout" xmlns:taskbar="http://schemas.microsoft.com/Start/2014/TaskbarLayout" Version="1">
+  <CustomTaskbarLayoutCollection PinListPlacement="Replace">
+    <defaultlayout:TaskbarLayout>
+      <taskbar:TaskbarPinList>
+        <taskbar:DesktopApp DesktopApplicationLinkPath="#leaveempty" />
+      </taskbar:TaskbarPinList>
+    </defaultlayout:TaskbarLayout>
+  </CustomTaskbarLayoutCollection>
+</LayoutModificationTemplate>
+"@
 }
 
 # whole PC
