@@ -1,0 +1,48 @@
+# Paste into Schneegans as the LAST "first logon" custom script (PowerShell).
+# Finds Ultra.ps1 on the install media or add-on media, copies the folder to C:, starts it hidden.
+$dest = 'C:\Windows\Setup\Scripts\Ultra'
+$log = 'C:\Windows\Setup\Scripts\Ultra-launcher.log'
+function Note($t) { Add-Content -LiteralPath $log -Value ('{0:u} {1}' -f (Get-Date), $t) }
+
+function Find-Ultra {
+    $usb = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object BusType -eq 'USB' |
+        Get-Partition -ErrorAction SilentlyContinue | Where-Object DriveLetter | ForEach-Object { "$($_.DriveLetter):\" })
+    $found = foreach ($d in [IO.DriveInfo]::GetDrives()) {
+        $root = $d.RootDirectory.FullName
+        if (-not $d.IsReady -or $root -eq "$env:SystemDrive\" -or $d.DriveType -eq 'Network') { continue }
+        $isSetupMedia = Test-Path -LiteralPath (Join-Path $root 'autounattend.xml')
+        if (-not ($isSetupMedia -or $d.DriveType -in 'Removable', 'CDRom' -or $root -in $usb)) { continue }
+
+        $level = @(Get-Item -LiteralPath $root -Force)
+        foreach ($depth in 0..2) {
+            foreach ($dir in $level) {
+                if ((Test-Path -LiteralPath (Join-Path $dir.FullName 'Ultra.ps1')) -and
+                    (Test-Path -LiteralPath (Join-Path $dir.FullName 'settings.json'))) {
+                    [pscustomobject]@{ Path = $dir.FullName; Depth = $depth; Rank = [int](-not $isSetupMedia) }
+                }
+            }
+            if ($depth -lt 2) {
+                $level = @($level | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory -ErrorAction SilentlyContinue })
+            }
+        }
+    }
+    $found | Sort-Object Rank, Depth, Path | Select-Object -First 1
+}
+
+$hit = $null
+for ($i = 0; $i -lt 12 -and -not $hit; $i++) {
+    $hit = Find-Ultra
+    if (-not $hit) { Start-Sleep -Seconds 5 }
+}
+if (-not $hit) {
+    Note 'Ultra.ps1 not found on any media'
+    Add-Type -AssemblyName System.Windows.Forms
+    [void][Windows.Forms.MessageBox]::Show('The Ultra folder was not found on the USB or ISO. Debloat and apps did not run.', 'Setup')
+    return
+}
+Note "Using $($hit.Path)"
+New-Item -ItemType Directory -Path $dest -Force | Out-Null
+Copy-Item -Path (Join-Path $hit.Path '*') -Destination $dest -Recurse -Force
+# media files are often read-only
+Get-ChildItem -LiteralPath $dest -Recurse -File | ForEach-Object { $_.IsReadOnly = $false }
+Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dest\Ultra.ps1`""

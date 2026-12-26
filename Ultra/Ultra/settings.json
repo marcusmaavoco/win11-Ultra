@@ -1,0 +1,9 @@
+{
+  "restorePoint": true,
+  "win11Debloat": true,
+  "apps": true,
+  "defaultApps": true,
+  "lockScreen": true,
+  "waitForSetupScriptsMinutes": 15,
+  "maxRestarts": 3
+}

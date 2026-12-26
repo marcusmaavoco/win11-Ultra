@@ -1,0 +1,54 @@
+name: Build Ultra.iso
+
+# A small add-on ISO: autounattend.xml + the Ultra folder. Attach it next to the Windows ISO.
+# Large installers are not in the repository: add them to Ultra/Apps/Installers yourself.
+# The account password is empty unless the repository secret ULTRA_PASSWORD is set.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Ultra/**'
+      - 'autounattend.template.xml'
+      - '.github/workflows/build-iso.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iso:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the ISO tool
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq genisoimage
+
+      - name: Put the files together
+        env:
+          ULTRA_PASSWORD: ${{ secrets.ULTRA_PASSWORD }}
+        run: |
+          mkdir iso
+          cp -r Ultra/Ultra iso/Ultra
+          mkdir -p iso/Ultra/Apps/Installers
+          python3 - <<'PY'
+          import os, re
+          from xml.sax.saxutils import escape
+          xml = open('autounattend.template.xml', encoding='utf-8', newline='').read()
+          password = os.environ.get('ULTRA_PASSWORD', '')
+          if password:
+              xml = re.sub(r'(<Password>\s*<Value>)(</Value>)',
+                           lambda m: m[1] + escape(password) + m[2], xml)
+          open('iso/autounattend.xml', 'w', encoding='utf-8', newline='').write(xml)
+          PY
+
+      - name: Make the ISO
+        run: genisoimage -quiet -udf -J -joliet-long -r -V ULTRA -o Ultra.iso iso
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: Ultra.iso
+          archive: false
+          if-no-files-found: error

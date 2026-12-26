@@ -1,0 +1,11 @@
+# Personal files: never commit
+private/
+
+# Built from private files; the answer files contain the account password
+autounattend.xml
+Ultra.zip
+**/Apps/Installers/*
+*.iso
+
+# Test files and logs
+*.log
