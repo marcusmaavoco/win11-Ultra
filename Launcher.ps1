@@ -41,6 +41,11 @@ if (-not $hit) {
     return
 }
 Note "Using $($hit.Path)"
+# black screen while the files are copied and Ultra starts
+$cover = Join-Path $hit.Path 'Cover.ps1'
+if (Test-Path -LiteralPath $cover) {
+    Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$cover`""
+}
 New-Item -ItemType Directory -Path $dest -Force | Out-Null
 Copy-Item -Path (Join-Path $hit.Path '*') -Destination $dest -Recurse -Force
 # media files are often read-only

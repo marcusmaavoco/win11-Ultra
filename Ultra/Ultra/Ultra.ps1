@@ -279,6 +279,16 @@ function Disable-Lock {
     [void][UltraLock]::SetThreadExecutionState([uint32]2147483648)
     $Form.TopMost = $false
 }
+# After a restart or a forced power-off, sign-in shows a black screen and Ultra instead of the desktop
+$ShellKey = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
+function Enable-Shell {
+    if ($DryRun -or -not $Settings.lockScreen -or -not (Test-Path "$Root\Cover.ps1")) { return }
+    Set-ItemProperty -Path $ShellKey -Name Shell -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Root\Cover.ps1`" -AsShell"
+}
+function Disable-Shell {
+    if ($DryRun) { return }
+    Remove-ItemProperty -Path $ShellKey -Name Shell -ErrorAction SilentlyContinue   # Cover.ps1 then starts Explorer
+}
 function Register-Resume {
     if ($DryRun) { return }
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -286,10 +296,11 @@ function Register-Resume {
         -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`"") `
         -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
         -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest) `
-        -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)) | Out-Null
+        -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4 -ExecutionTimeLimit ([TimeSpan]::Zero)) | Out-Null
 }
 function Unregister-Resume {
     if ($DryRun) { return }
+    Disable-Shell
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
 }
 function Test-RebootPending {
@@ -300,7 +311,7 @@ function Test-RebootPending {
 
 # ---------- engine ----------
 $Run = @{ phase = 'wait'; proc = $null; step = $null; started = $null; reboot = $false; quiet = 0
-          waitStart = Get-Date; lastPoll = [DateTime]::MinValue; canClose = $false }
+          waitStart = Get-Date; lastPoll = [DateTime]::MinValue; lastBeat = [DateTime]::MinValue; canClose = $false }
 
 function Stop-Child {
     if ($Run.proc -and -not $Run.proc.HasExited) { & taskkill.exe /PID $Run.proc.Id /T /F 2>&1 | Out-Null }
@@ -370,6 +381,11 @@ function Test-SchneegansBusy {
 }
 
 function Invoke-Tick {
+    # tells Cover.ps1 that Ultra is on screen and alive
+    if (-not $DryRun -and ((Get-Date) - $Run.lastBeat).TotalSeconds -ge 2) {
+        $Run.lastBeat = Get-Date
+        Set-Content -LiteralPath "$Root\alive" -Value '' -ErrorAction SilentlyContinue
+    }
     if (-not $DryRun -and $Run.phase -in 'wait', 'run', 'blocked') {
         if ([UltraLock]::UnlockRequested) {
             Stop-Child; Complete-Run 'Stopped with the unlock keys. Some steps did not run.'; return
@@ -383,7 +399,7 @@ function Invoke-Tick {
             $Status.Text = 'Waiting for Windows sign-in scripts to finish...'
             if (Test-SchneegansBusy) { $Run.quiet = 0 } else { $Run.quiet++ }
             $late = ((Get-Date) - $Run.waitStart).TotalMinutes -gt $Settings.waitForSetupScriptsMinutes
-            if ($Run.quiet -ge 3 -or $late) { $Run.phase = 'run' }
+            if ($Run.quiet -ge 3 -or $late) { Enable-Shell; $Run.phase = 'run' }
         }
         'run' {
             if ($Run.proc) {
@@ -445,6 +461,7 @@ try {
         if ($State.results.ContainsKey($s.Id)) { Show-Result $s.Id $State.results[$s.Id].result $State.results[$s.Id].detail }
     }
     Register-Resume
+    if ($State.results.Count) { Enable-Shell; $Run.phase = 'run' }
     $Form.Add_Shown({ Enable-Lock; $Form.Activate(); $Timer.Start() })
     [Windows.Forms.Application]::Run($Form)
 } finally {

@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write       # needed to create the release
 
 jobs:
   iso:
@@ -52,7 +52,7 @@ jobs:
           isoinfo -J -i Ultra.iso -f > list.txt
           echo "files: $(wc -l < list.txt)"
           for f in /autounattend.xml /Ultra/Ultra.ps1 /Ultra/settings.json /Ultra/Apps/apps.json \
-                   /Ultra/Steps/InstallApp.ps1 /Ultra/Debloat/Win11Debloat-Config.json \
+                   /Ultra/Cover.ps1 /Ultra/Steps/InstallApp.ps1 /Ultra/Debloat/Win11Debloat-Config.json \
                    /Ultra/Debloat/Win11Debloat/Win11Debloat.ps1; do
             grep -qxF "$f" list.txt || { echo "missing: $f"; exit 1; }
             echo "ok: $f"
@@ -63,3 +63,12 @@ jobs:
           path: Ultra.iso
           archive: false
           if-no-files-found: error
+
+      - name: Publish a release with the ISO
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "iso-${{ github.run_number }}" Ultra.iso \
+            --target "$GITHUB_SHA" \
+            --title "Ultra.iso build ${{ github.run_number }}" \
+            --notes "Attach next to the Windows ISO. Large installers are not included."
