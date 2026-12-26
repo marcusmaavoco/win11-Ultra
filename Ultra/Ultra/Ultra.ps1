@@ -220,6 +220,8 @@ $List = New-Object Windows.Forms.ListView
 $List.Dock = 'Fill'; $List.View = 'Details'; $List.FullRowSelect = $true
 $List.BackColor = $Form.BackColor; $List.ForeColor = $Form.ForeColor
 foreach ($c in @(@('Stage', 110), @('Item', 260), @('Result', 110), @('Details', 420))) { [void]$List.Columns.Add($c[0], $c[1]) }
+$List.Add_SizeChanged({ $List.Columns[3].Width = [Math]::Max(420, $List.ClientSize.Width - 480) })
+$List.ShowItemToolTips = $true
 $Title = New-Object Windows.Forms.Label
 $Title.Dock = 'Top'; $Title.Height = 48; $Title.Font = New-Object Drawing.Font('Segoe UI', 18)
 $Status = New-Object Windows.Forms.Label
@@ -380,6 +382,15 @@ function Test-SchneegansBusy {
         $_.ProcessId -ne $PID -and $_.CommandLine -match 'Setup\\Scripts\\(FirstLogon|UserOnce)\.ps1' })
 }
 
+function Show-Progress {
+    $s = $Run.step
+    $safe = $s.Id -replace '[^\w.-]', '_'
+    $line = Get-Content -LiteralPath "$LogDir\$safe.out.log" -Tail 5 -ErrorAction SilentlyContinue |
+        Where-Object { $_.Trim() -and $_ -notmatch 'Transcript (started|stopped)|^\*+$' } | Select-Object -Last 1
+    $ran = (Get-Date) - $Run.started
+    $Status.Text = '{0}: {1}   ({2}:{3:00})' -f $s.Stage, $s.Name, [int][Math]::Floor($ran.TotalMinutes), $ran.Seconds
+    if ($line -and $Rows[$s.Id]) { $Rows[$s.Id].SubItems[3].Text = $line.Trim() }
+}
 function Invoke-Tick {
     # tells Cover.ps1 that Ultra is on screen and alive
     if (-not $DryRun -and ((Get-Date) - $Run.lastBeat).TotalSeconds -ge 2) {
@@ -403,8 +414,9 @@ function Invoke-Tick {
         }
         'run' {
             if ($Run.proc) {
-                if ($Run.proc.HasExited) { Complete-Step }
-                elseif (((Get-Date) - $Run.started).TotalMinutes -gt $Run.step.Minutes) {
+                if ($Run.proc.HasExited) { Complete-Step; return }
+                Show-Progress
+                if (((Get-Date) - $Run.started).TotalMinutes -gt $Run.step.Minutes) {
                     Stop-Child; Set-Result $Run.step.Id 'Failed' "Timed out after $($Run.step.Minutes) minutes"
                 }
                 return

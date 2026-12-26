@@ -94,7 +94,5 @@
   { "name": "Craft Anything", "category": "Apps", "winget": "ArtCraft.CraftAnything",
     "github": { "repo": "storytold/craft-anything", "asset": "-windows-x64\\.msi$" } },
   { "name": "Cisco Packet Tracer", "category": "Apps",
-    "file": "^CiscoPacketTracer.*\\.exe$", "args": "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" },
-  { "name": "Npcap installer to Downloads", "category": "Apps", "copyToDownloads": true,
-    "file": "^npcap-.*\\.exe$" }
+    "file": "^CiscoPacketTracer.*\\.exe$", "args": "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" }
 ]
