@@ -120,7 +120,7 @@ $Settings = Get-Content -LiteralPath (Join-Path $Root 'settings.json') -Raw | Co
 Write-Log "Ultra started$(if (Test-Path -LiteralPath $StateFile) { ' again (resuming)' })"
 trap { Write-Log "ERROR at start: $_ $($_.ScriptStackTrace)"; break }
 $Resumed = -not $DryRun -and (Test-Path -LiteralPath $StateFile)
-$State = @{ results = @{}; attempts = @{}; restarts = 0; userOnce = [bool]$DryRun; firstLogon = $false }
+$State = @{ results = @{}; attempts = @{}; restarts = 0; userOnce = [bool]$DryRun; firstLogon = $false; started = [DateTime]::UtcNow.Ticks }
 if (Test-Path -LiteralPath $StateFile) {
     try {
         $saved = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -129,6 +129,7 @@ if (Test-Path -LiteralPath $StateFile) {
         $State.restarts = [int]$saved.restarts
         if ($saved.userOnce) { $State.userOnce = $true }
         if ($saved.firstLogon) { $State.firstLogon = $true }
+        if ($saved.started) { $State.started = [long]$saved.started }
     } catch { Write-Log "The saved progress was damaged, starting the steps over: $($_.Exception.Message)" }
 }
 # written through to the disk, so that pulling the power cannot leave an empty file
@@ -228,7 +229,7 @@ if ($Settings.win11Debloat) {
     [void]$Steps.Add((New-Step 'win11debloat-new' $Debloat 'Win11Debloat (new users)' (PsFile $w11 "-CLI -Silent -Sysprep -Config `"$newCfg`"") 45 $skipNew))
     [void]$Steps.Add((New-Step 'checkapps' $Debloat 'Check removed apps' (PsFile "$Root\Steps\CheckRemovedApps.ps1" "-Config `"$w11cfg`"") 10 $skip))
 }
-[void]$Steps.Add((New-Step 'openssh' $Debloat 'OpenSSH server' (PsFile "$Root\Steps\OpenSsh.ps1") 30 $null))
+[void]$Steps.Add((New-Step 'openssh' $Debloat 'OpenSSH server' (PsFile "$Root\Steps\OpenSsh.ps1") 10 $null))
 if ($Settings.apps) {
     $apps = @(Get-Content -LiteralPath "$Root\Apps\apps.json" -Raw | ConvertFrom-Json | ForEach-Object { $_ } |
         Where-Object { $_.enabled -ne $false } | Where-Object {
@@ -413,7 +414,7 @@ function Complete-Run([string]$Message, [switch]$Success) {
     if (-not $Run.free) { Restart-Desktop }
     Unregister-Resume; Disable-Lock
     $summary = Get-Summary
-    Write-Log "$Message $summary"
+    Write-Log "$Message $summary   Total time $(Get-Elapsed)"
     $restart = @(if ($Success) { Get-RestartList })
     if ($restart) { Write-Log "Restart the PC to finish: $($restart -join ', ')" }
     Save-SetupLogs
@@ -618,7 +619,7 @@ try {
     $left = @($Steps | Where-Object { -not $State.results.ContainsKey($_.Id) })
     if ($Resumed -and -not $left) {
         Unregister-Resume; Disable-Lock
-        Write-Log "Setup finished after the restart. $(Get-Summary)"
+        Write-Log "Setup finished after the restart. $(Get-Summary)   Total time $(Get-Elapsed)"
         Save-SetupLogs
     } else {
         Register-Resume

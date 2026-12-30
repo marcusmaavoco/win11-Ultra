@@ -53,6 +53,7 @@ $Xaml = @'
             </StackPanel>
           </Border>
         </StackPanel>
+        <TextBlock x:Name="Elapsed" FontSize="12" Foreground="White" Opacity="0.55" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="14,9,0,0"/>
         <Button x:Name="Minimize" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Top" Width="36" Height="32"
                 Cursor="Hand" ToolTip="Minimize">
           <Button.Template>
@@ -80,7 +81,7 @@ function Open-Window([bool]$Full) {
     $window = [Windows.Markup.XamlReader]::Parse($Xaml)
     $old = $Ui.window
     $Ui.window = $window; $Ui.full = $Full
-    foreach ($name in 'Card', 'Icon', 'Title', 'Item', 'Detail', 'Notice', 'NoticeTitle', 'NoticeList', 'Track', 'Fill', 'Banner', 'Counter', 'Minimize') {
+    foreach ($name in 'Card', 'Icon', 'Title', 'Item', 'Detail', 'Notice', 'NoticeTitle', 'NoticeList', 'Track', 'Fill', 'Banner', 'Counter', 'Elapsed', 'Minimize') {
         $Ui[$name] = $window.FindName($name)
     }
     $parameters = [Windows.SystemParameters]
@@ -117,6 +118,7 @@ function Update-Window {
     $done = @($mine | Where-Object { $_.result -notin 'Waiting', 'Running' }).Count
     $running = $mine | Where-Object { $_.result -eq 'Running' } | Select-Object -First 1
     $all = @($Steps | ForEach-Object { $Rows[$_.Id] })
+    $Ui.Elapsed.Text = Get-Elapsed
 
     if ($View.finished) {
         $Ui.Icon.RenderTransform = $null
@@ -150,6 +152,13 @@ function Update-Window {
         }
         $Ui.Notice.Visibility = 'Visible'
     } else { $Ui.Notice.Visibility = 'Collapsed' }
+}
+
+# since Ultra first started, restarts included
+function Get-Elapsed {
+    $span = [DateTime]::UtcNow - (New-Object DateTime([long]$State.started, [DateTimeKind]::Utc))
+    $format = if ($span.TotalHours -ge 1) { '{0}:{1:00}:{2:00}' } else { '{1}:{2:00}' }
+    $format -f [int][Math]::Floor($span.TotalHours), $span.Minutes, $span.Seconds
 }
 
 function Get-WindowHandle { (New-Object Windows.Interop.WindowInteropHelper($Ui.window)).Handle }
