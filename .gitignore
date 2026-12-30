@@ -5,6 +5,9 @@ private/
 autounattend.xml
 Ultra.zip
 **/Apps/Installers/*
+!**/Apps/Installers/OpenSSH-Win64-*.msi
+autounattend-pico.xml
+Pico.zip
 *.iso
 
 # Test files and logs

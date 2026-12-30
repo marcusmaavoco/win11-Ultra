@@ -116,30 +116,41 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: ./.github/Get-Debloat.ps1 -Cache debloat-cache -Config Ultra-PXE/user/ultra/Ultra/Debloat/Win11Debloat-Config.json -Target Ultra-PXE/user/ultra/Ultra/Debloat/Win11Debloat
+        run: |
+          ./.github/Get-Debloat.ps1 -Cache debloat-cache -Config Ultra/Ultra/Debloat/Win11Debloat-Config.json -Target Ultra/Ultra/Debloat/Win11Debloat
+          ./.github/Get-Debloat.ps1 -Cache debloat-cache -Config Ultra-pico/Ultra-pico/Debloat/Win11Debloat-Config.json -Target Ultra-pico/Ultra-pico/Debloat/Win11Debloat
 
       - name: Put the files together
         env:
           ULTRA_PASSWORD: ${{ secrets.ULTRA_PASSWORD }}
         run: |
-          mkdir -p out/user/scripts out/user/ultra
-          cp -r Ultra-PXE/user/ultra/Ultra out/user/ultra/Ultra
+          mkdir -p out/user/scripts out/user/ultra stage
           cp -r Ultra-PXE/user/inject out/user/inject   # VirtIO drivers, for iVentoy's injection file
+          cp Ultra/Ultra/Cover.ps1 out/user/ultra/
+          cp -r Ultra/Ultra stage/Ultra
+          cp -r Ultra-pico/Ultra-pico stage/Ultra-pico
+          rm -rf stage/Ultra-pico/Files
+          cp Ultra-PXE/pico/CopyApps.ps1 stage/Ultra-pico/Steps/   # Pico mode downloads its apps
+          mkdir -p stage/Ultra-pico/Installers
+          cp Ultra/Ultra/Apps/Installers/OpenSSH-Win64-*.msi stage/Ultra-pico/Installers/
           python3 - <<'PY'
           import json, os, re
           from xml.sax.saxutils import escape
-          xml = open('autounattend-pxe.template.xml', encoding='utf-8', newline='').read()
           password = os.environ.get('ULTRA_PASSWORD', '')
+          for template, name in (('autounattend-pxe.template.xml', 'autounattend.xml'),
+                                 ('autounattend-pxe-pico.template.xml', 'autounattend-pico.xml')):
+              xml = open(template, encoding='utf-8', newline='').read()
+              if password:
+                  xml = re.sub(r'(<Password>\s*<Value>)qwerty(</Value>)',
+                               lambda m: m[1] + escape(password) + m[2], xml)
+              open('out/user/scripts/' + name, 'w', encoding='utf-8', newline='').write(xml)
           if password:
-              xml = re.sub(r'(<Password>\s*<Value>)qwerty(</Value>)',
-                           lambda m: m[1] + escape(password) + m[2], xml)
-              path = 'out/user/ultra/Ultra/settings.json'
+              path = 'stage/Ultra/settings.json'
               settings = json.load(open(path, encoding='utf-8-sig'))
               settings['password'] = password
               json.dump(settings, open(path, 'w', encoding='utf-8'), indent=2)
-          open('out/user/scripts/autounattend.xml', 'w', encoding='utf-8', newline='').write(xml)
           PY
-          (cd out/user/ultra && zip -qr Ultra.zip Ultra)
+          (cd stage && zip -qr ../out/user/ultra/Ultra.zip Ultra && zip -qr ../out/user/ultra/Pico.zip Ultra-pico)
 
       - name: Zip it
         run: (cd out && zip -qr ../Ultra-PXE.zip user)
@@ -147,15 +158,13 @@ jobs:
       - name: Check what is in the zip
         run: |
           unzip -Z1 Ultra-PXE.zip > list.txt
-          echo "files: $(wc -l < list.txt)"
-          for f in user/scripts/autounattend.xml user/inject/virtio.7z user/ultra/Ultra.zip user/ultra/Ultra/Cover.ps1 \
-                   user/ultra/Ultra/Ultra.ps1 user/ultra/Ultra/Window.ps1 user/ultra/Ultra/settings.json user/ultra/Ultra/Apps/apps.json \
-                   user/ultra/Ultra/Steps/AutoLogon.ps1 user/ultra/Ultra/Steps/Cleanup.ps1 \
-                   user/ultra/Ultra/Steps/OpenSsh.ps1 user/ultra/Ultra/Steps/Prefetch.ps1 \
-                   user/ultra/Ultra/Debloat/Win11Debloat-Config.json; do
+          for f in user/scripts/autounattend.xml user/scripts/autounattend-pico.xml user/inject/virtio.7z \
+                   user/ultra/Ultra.zip user/ultra/Pico.zip user/ultra/Cover.ps1; do
             grep -qxF "$f" list.txt || { echo "missing: $f"; exit 1; }
             echo "ok: $f"
           done
+          unzip -Z1 out/user/ultra/Ultra.zip | grep -q 'Apps/Installers/OpenSSH-Win64-' || { echo "no OpenSSH in Ultra.zip"; exit 1; }
+          unzip -Z1 out/user/ultra/Pico.zip | grep -q 'Ultra-pico/Installers/OpenSSH-Win64-' || { echo "no OpenSSH in Pico.zip"; exit 1; }
 
       - uses: actions/upload-artifact@v7
         with:

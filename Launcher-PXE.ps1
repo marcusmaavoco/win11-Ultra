@@ -21,7 +21,7 @@ function Start-CoverFromServer {
     if (-not $pxeServer -or $pxeServer.StartsWith('$')) { return }
     try {
         $cover = Join-Path $dest 'Cover.ps1'
-        Invoke-WebRequest -Uri "http://${pxeServer}:$pxePort/user/ultra/Ultra/Cover.ps1" -OutFile $cover -UseBasicParsing -TimeoutSec 30
+        Invoke-WebRequest -Uri "http://${pxeServer}:$pxePort/user/ultra/Cover.ps1" -OutFile $cover -UseBasicParsing -TimeoutSec 30
         Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$cover`" -Heartbeat `"$dest\alive`""
     } catch { Note "No black screen: $($_.Exception.Message)" }
 }
