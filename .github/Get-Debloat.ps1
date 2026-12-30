@@ -24,6 +24,7 @@ if (-not $Cache) { throw '-Cache is required' }
 
 # the parts the setup runs; the release also holds launchers it does not need
 $parts = 'Assets', 'Config', 'Regfiles', 'Schemas', 'Scripts', 'LICENSE', 'Win11Debloat.ps1'
+[IO.Directory]::SetCurrentDirectory((Get-Location).ProviderPath)
 $kept = Join-Path $Cache $tag
 if (-not (Test-Path -LiteralPath (Join-Path $kept 'Win11Debloat.ps1'))) {
     $asset = $release.assets | Where-Object name -eq 'Win11Debloat.zip' | Select-Object -First 1
@@ -34,7 +35,21 @@ if (-not (Test-Path -LiteralPath (Join-Path $kept 'Win11Debloat.ps1'))) {
     if ((Get-FileHash -LiteralPath $zip).Hash -ne $asset.digest.Substring(7)) { throw 'the download does not match its checksum' }
     $unpacked = Join-Path $Cache "$tag.unpack"
     Remove-Item -LiteralPath $unpacked, $kept -Recurse -Force -ErrorAction SilentlyContinue
-    Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
+    # entry by entry: the zip may use "\" in names, which Linux would take as part of a file name
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $root = [IO.Path]::GetFullPath($unpacked) + [IO.Path]::DirectorySeparatorChar
+    New-Item -ItemType Directory -Path $unpacked -Force | Out-Null
+    $archive = [IO.Compression.ZipFile]::OpenRead([IO.Path]::GetFullPath($zip))
+    try {
+        foreach ($entry in $archive.Entries) {
+            $name = $entry.FullName -replace '\\', '/'
+            if ($name.EndsWith('/')) { continue }
+            $to = [IO.Path]::GetFullPath((Join-Path $unpacked $name))
+            if (-not $to.StartsWith($root)) { throw "the zip points outside its folder: $name" }
+            New-Item -ItemType Directory -Path (Split-Path $to) -Force | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $to, $true)
+        }
+    } finally { $archive.Dispose() }
     $script = Get-ChildItem -LiteralPath $unpacked -Recurse -File -Filter Win11Debloat.ps1 | Select-Object -First 1
     if (-not $script) { throw 'Win11Debloat.ps1 is not in the release' }
     New-Item -ItemType Directory -Path $kept -Force | Out-Null
