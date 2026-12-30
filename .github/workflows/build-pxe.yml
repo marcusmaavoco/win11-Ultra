@@ -46,6 +46,7 @@ jobs:
         run: |
           mkdir -p out/user/scripts out/user/ultra
           cp -r Ultra-PXE/user/ultra/Ultra out/user/ultra/Ultra
+          cp -r Ultra-PXE/user/inject out/user/inject   # VirtIO drivers, for iVentoy's injection file
           python3 - <<'PY'
           import json, os, re
           from xml.sax.saxutils import escape
@@ -69,7 +70,7 @@ jobs:
         run: |
           unzip -Z1 Ultra-PXE.zip > list.txt
           echo "files: $(wc -l < list.txt)"
-          for f in user/scripts/autounattend.xml user/ultra/Ultra.zip user/ultra/Ultra/Cover.ps1 \
+          for f in user/scripts/autounattend.xml user/inject/virtio.7z user/ultra/Ultra.zip user/ultra/Ultra/Cover.ps1 \
                    user/ultra/Ultra/Ultra.ps1 user/ultra/Ultra/Window.ps1 user/ultra/Ultra/settings.json user/ultra/Ultra/Apps/apps.json \
                    user/ultra/Ultra/Steps/AutoLogon.ps1 user/ultra/Ultra/Steps/Cleanup.ps1 \
                    user/ultra/Ultra/Steps/OpenSsh.ps1 user/ultra/Ultra/Steps/Prefetch.ps1 \
