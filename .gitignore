@@ -9,3 +9,6 @@ Ultra.zip
 
 # Test files and logs
 *.log
+
+# Ultra-pico's app files (built by Get-Files.ps1 into private\pico)
+Ultra-pico/Ultra-pico/Files/

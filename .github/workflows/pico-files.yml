@@ -1,0 +1,72 @@
+name: Cache Ultra-pico app files
+
+# Downloads and unpacks the apps Ultra-pico copies onto the PC (Chrome, MobaXterm, OpenSSH), keeps them
+# in the Actions cache and offers them as one download. It looks every day and only downloads again when
+# one of the apps has a new version.
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'Ultra-pico/Get-Files.ps1'
+      - '.github/workflows/pico-files.yml'
+  workflow_dispatch:
+    inputs:
+      fresh:
+        description: Download again, even if these versions are already cached
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  files:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: See which versions are current
+        id: current
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $now = .\Ultra-pico\Get-Files.ps1 -Check
+          $key = "pico-files-${{ hashFiles('Ultra-pico/Get-Files.ps1') }}-$now"
+          if ('${{ inputs.fresh }}' -eq 'true') { $key += '-${{ github.run_id }}' }
+          "key=$key" | Out-File $env:GITHUB_OUTPUT -Append -Encoding ascii
+          $key
+
+      # the daily run only asks whether these versions are cached already
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: pico-files
+          key: ${{ steps.current.outputs.key }}
+          lookup-only: ${{ github.event_name == 'schedule' }}
+
+      - name: Download and unpack
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .\Ultra-pico\Get-Files.ps1 -Out "$PWD\pico-files"
+
+      - name: Check the folders
+        if: github.event_name != 'schedule' || steps.cache.outputs.cache-hit != 'true'
+        shell: powershell
+        run: |
+          foreach ($f in 'Chrome\chrome.exe', 'ChromeUpdater\updater.exe', 'MobaXterm', 'OpenSSH\sshd.exe', 'versions.txt') {
+              if (-not (Test-Path "pico-files\$f")) { throw "missing: $f" }
+          }
+          Get-Content pico-files\versions.txt
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'schedule' || steps.cache.outputs.cache-hit != 'true'
+        with:
+          name: Ultra-pico-files
+          path: pico-files
+          if-no-files-found: error
+          retention-days: 7    # large; the private repo's artifact storage is limited
