@@ -1,6 +1,7 @@
 param(
     [long]$Since,          # close apps the installs started after this moment (ticks)
     [string]$KeepList,     # the shortcuts that were on the desktop before the installs
+    [switch]$InUse,        # someone is at the PC: leave what they opened from the desktop
     [switch]$Preview       # only say what would be turned off
 )
 # Nothing starts by itself after setup. Entries are switched off the way Task Manager does it,
@@ -84,11 +85,26 @@ if ($Since -and -not $Preview) {
     $start = New-Object DateTime($Since)
     $session = (Get-Process -Id $PID).SessionId
     $places = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)
-    Get-Process | Where-Object { $_.SessionId -eq $session } | ForEach-Object {
+    $parents = @{}; $shells = @{}
+    if ($InUse) {
+        foreach ($p in Get-CimInstance Win32_Process) {
+            $parents[[int]$p.ProcessId] = [int]$p.ParentProcessId
+            if ($p.Name -in 'explorer.exe', 'rustyfiles.exe') { $shells[[int]$p.ProcessId] = $true }
+        }
+    }
+    # started from the desktop or Start menu, directly or through another program
+    function Test-Opened([int]$Id) {
+        for ($depth = 0; $depth -lt 8 -and $parents.ContainsKey($Id); $depth++) {
+            $Id = $parents[$Id]
+            if ($shells[$Id]) { return $true }
+        }
+        $false
+    }
+    Get-Process | Where-Object { $_.SessionId -eq $session -and -not (Test-Opened $_.Id) } | ForEach-Object {
         try {
             $path = $_.Path
             if ($path -and $_.StartTime -gt $start -and ($places | Where-Object { $path.StartsWith("$_\", 'OrdinalIgnoreCase') }) -and
-                $path -notmatch '\\Microsoft\\|\\WindowsApps\\Microsoft\.|\\WindowsPowerShell\\') {
+                $path -notmatch '\\Microsoft\\|\\WindowsApps\\Microsoft\.|\\WindowsPowerShell\\|vdagent') {
                 Stop-Process -Id $_.Id -Force
                 "Closed $($_.ProcessName)"
             }

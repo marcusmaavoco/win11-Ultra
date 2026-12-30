@@ -4,7 +4,8 @@ $dest = "$env:SystemDrive\tmp\Ultra"
 New-Item -ItemType Directory -Path $dest -Force | Out-Null
 # Ultra runs as administrator from here, so only administrators may change it
 & icacls.exe $dest /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
-$log = "$dest\Ultra.log"      # the one log of the whole setup
+New-Item -ItemType Directory -Path "$dest\logs" -Force | Out-Null
+$log = "$dest\logs\Ultra.log"      # the one log of the whole setup
 # this is the last first sign-in script: Ultra reads the marker to know they all ran
 Set-Content -LiteralPath "$dest\firstlogon-done" -Value ''
 function Note($t) { Add-Content -LiteralPath $log -Value ('{0:u} {1}' -f (Get-Date), $t) -Encoding UTF8 }

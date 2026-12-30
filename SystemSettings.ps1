@@ -125,6 +125,12 @@ function Install-Ultra {
     Copy-Item -Path "$source\*" -Destination $dest -Recurse -Force
     Get-ChildItem -LiteralPath $dest -Recurse -File | ForEach-Object { $_.IsReadOnly = $false }
 
+    # default apps have to be imported now, before the first account is created
+    if (Test-Path "$dest\Steps\SetDefaultApps.ps1") {
+        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$dest\Steps\SetDefaultApps.ps1" -AtInstall
+        Note "$(if ($LASTEXITCODE) { 'FAIL ' } else { 'OK   ' }) default apps: $($out -join ' ')"
+    }
+
     Register-ScheduledTask -TaskName 'UltraResume' -Force `
         -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dest\Ultra.ps1`"") `
         -Trigger (New-ScheduledTaskTrigger -AtLogOn) `
@@ -138,7 +144,8 @@ function Install-Ultra {
     & reg.exe unload HKU\UltraDefault | Out-Null
     try { Write-VolumeCache -DriveLetter $env:SystemDrive.Substring(0, 1) } catch { }
     Note "OK    Ultra installed from $source"
-    Add-Content -LiteralPath "$dest\Ultra.log" -Encoding UTF8 -Value ('{0:u} Installed during Windows setup from {1}' -f (Get-Date), $source)
+    New-Item -ItemType Directory -Path "$dest\logs" -Force | Out-Null
+    Add-Content -LiteralPath "$dest\logs\Ultra.log" -Encoding UTF8 -Value ('{0:u} Installed during Windows setup from {1}' -f (Get-Date), $source)
 }
 if (-not $TestRoot) { try { Install-Ultra } catch { Note "FAIL  Ultra takeover: $($_.Exception.Message)" } }
 

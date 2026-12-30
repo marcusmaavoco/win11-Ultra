@@ -469,10 +469,10 @@ foreach( $file in $Document.unattend.Extensions.File ) {
 		</ExtractScript>
 		<File path="C:\Windows\Setup\Scripts\GetComputerName.ps1">
 # Paste into Schneegans: Computer name -&gt; set by a PowerShell script.
-# Returns a name like Ultra-7K3QXM (Windows allows at most 15 characters).
+# Returns a name like ULTRA-7K3QXM (Windows allows at most 15 characters).
 $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'   # no O/0 or I/1, which look alike
 $random = -join (1..6 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })
-"Ultra-$random"
+"ULTRA-$random"
 		</File>
 		<File path="C:\Windows\Setup\Scripts\SetComputerName.ps1">
 $ErrorActionPreference = 'Stop';
@@ -1347,6 +1347,12 @@ function Install-Ultra {
     Copy-Item -Path "$source\*" -Destination $dest -Recurse -Force
     Get-ChildItem -LiteralPath $dest -Recurse -File | ForEach-Object { $_.IsReadOnly = $false }
 
+    # default apps have to be imported now, before the first account is created
+    if (Test-Path "$dest\Steps\SetDefaultApps.ps1") {
+        $out = &amp; powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$dest\Steps\SetDefaultApps.ps1" -AtInstall
+        Note "$(if ($LASTEXITCODE) { 'FAIL ' } else { 'OK   ' }) default apps: $($out -join ' ')"
+    }
+
     Register-ScheduledTask -TaskName 'UltraResume' -Force `
         -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dest\Ultra.ps1`"") `
         -Trigger (New-ScheduledTaskTrigger -AtLogOn) `
@@ -1360,7 +1366,8 @@ function Install-Ultra {
     &amp; reg.exe unload HKU\UltraDefault | Out-Null
     try { Write-VolumeCache -DriveLetter $env:SystemDrive.Substring(0, 1) } catch { }
     Note "OK    Ultra installed from $source"
-    Add-Content -LiteralPath "$dest\Ultra.log" -Encoding UTF8 -Value ('{0:u} Installed during Windows setup from {1}' -f (Get-Date), $source)
+    New-Item -ItemType Directory -Path "$dest\logs" -Force | Out-Null
+    Add-Content -LiteralPath "$dest\logs\Ultra.log" -Encoding UTF8 -Value ('{0:u} Installed during Windows setup from {1}' -f (Get-Date), $source)
 }
 if (-not $TestRoot) { try { Install-Ultra } catch { Note "FAIL  Ultra takeover: $($_.Exception.Message)" } }
 
@@ -1382,7 +1389,8 @@ $dest = "$env:SystemDrive\tmp\Ultra"
 New-Item -ItemType Directory -Path $dest -Force | Out-Null
 # Ultra runs as administrator from here, so only administrators may change it
 &amp; icacls.exe $dest /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
-$log = "$dest\Ultra.log"      # the one log of the whole setup
+New-Item -ItemType Directory -Path "$dest\logs" -Force | Out-Null
+$log = "$dest\logs\Ultra.log"      # the one log of the whole setup
 # this is the last first sign-in script: Ultra reads the marker to know they all ran
 Set-Content -LiteralPath "$dest\firstlogon-done" -Value ''
 function Note($t) { Add-Content -LiteralPath $log -Value ('{0:u} {1}' -f (Get-Date), $t) -Encoding UTF8 }

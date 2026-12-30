@@ -2,7 +2,9 @@ param(
     [Parameter(Mandatory)][string]$Name,
     [switch]$Check,                                    # only report which sources resolve, install nothing
     [string]$AppsDir,
-    [switch]$Member                                    # one app out of a group (ArtCraft)
+    [switch]$Member,                                   # one app out of a group (ArtCraft)
+    [switch]$Download,                                 # only fetch the installer ahead (Prefetch.ps1)
+    [string]$CacheDir                                  # where fetched installers wait
 )
 # Tries GitHub release -> winget library -> Microsoft Store -> your own file in Apps\Installers.
 # Every line printed is shown live in the setup window, so each one is written for a person.
@@ -10,6 +12,10 @@ param(
 $ErrorActionPreference = 'Stop'
 # $PSScriptRoot is empty inside param() when Windows PowerShell runs a file, so it is set here
 if (-not $AppsDir) { $AppsDir = Join-Path $PSScriptRoot '..\Apps' }
+# next to the setup's own files, where only administrators can write
+if (-not $CacheDir) { $CacheDir = Join-Path $PSScriptRoot '..\cache' }
+# msiexec cannot open a path with ".." in it
+$AppsDir = [IO.Path]::GetFullPath($AppsDir); $CacheDir = [IO.Path]::GetFullPath($CacheDir)
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $app = Get-Content -LiteralPath "$AppsDir\apps.json" -Raw | ConvertFrom-Json | ForEach-Object { $_ } |
     ForEach-Object { if ($Member) { $_.group } else { $_; $_.group } } |
@@ -79,12 +85,26 @@ function Get-Winget {
     throw 'winget is not available'
 }
 
+# another installer still running (the sign-in scripts, or a wrapper's own MSI): wait for our turn
+function Invoke-WhenFree([scriptblock]$Run) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $code = @(& $Run)[-1]
+        # msiexec 1618, winget INSTALL_IN_PROGRESS
+        if ($code -notin 1618, -1978334974 -or $watch.Elapsed.TotalMinutes -gt 5) { return $code }
+        Write-Host "Waiting for another installer to finish... $(Format-Seconds $watch)"
+        Start-Sleep -Seconds 10
+    }
+}
+
 function Install-WithWinget($Id, $Source) {
     $winget = Get-Winget
     $common = "--id `"$Id`" -e --source $Source --accept-source-agreements --disable-interactivity"
     if ($app.arch) { $common += " --architecture $($app.arch)" }
     if ($Check) { return Invoke-Program $winget "show $common" 3 }
     $extra = '--silent --accept-package-agreements'
+    # with the x64 one installed, winget takes the x86 one for the same package and installs nothing
+    if ($app.arch -eq 'x86') { $extra += ' --force' }
     if ($app.scope -and $Source -eq 'winget') { $extra += " --scope $($app.scope)" }
     if ($app.override -and $Source -eq 'winget') { $extra += " --override `"$($app.override)`"" }
     $out = Join-Path $env:TEMP "ultra-winget-$PID.txt"
@@ -100,7 +120,7 @@ function Install-WithWinget($Id, $Source) {
         "$($now.text)$(if ($now.size) { ": $($now.size)" })... $(Format-Seconds $seen.watch)"
     }
     try {
-        $code = Invoke-Program $winget "install $common $extra" 15 $status $out
+        $code = Invoke-WhenFree { Invoke-Program $winget "install $common $extra" 15 $status $out }
         & $record
         # winget's own messages go to the log when it fails
         if ($code -ne 0) { Get-Content -LiteralPath $out -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { $_ -match '[a-z]{3}' } | ForEach-Object { Write-Host "  winget: $_" } }
@@ -116,14 +136,14 @@ function Install-File($Path, $Arguments) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $status = { "Running the installer... $(Format-Seconds $watch)" }
     Write-Host 'Running the installer...'
-    $code = switch -regex ($Path) {
+    $code = Invoke-WhenFree { switch -regex ($Path) {
         '\.msi$' { Invoke-Program 'msiexec.exe' "/i `"$Path`" /qn /norestart $Arguments" 15 $status; break }
         '\.(msix|msixbundle)$' { Add-AppxProvisionedPackage -Online -PackagePath $Path -SkipLicense | Out-Null; 0; break }
         default {
             if (-not $Arguments) { throw 'no silent install arguments for this .exe' }
             Invoke-Program $Path $Arguments 15 $status
         }
-    }
+    } }
     [void]$times.Add("install $(Format-Seconds $watch)")
     $code
 }
@@ -155,12 +175,87 @@ function Save-Url($Url, $Path, $Label) {
     [void]$times.Add(('download {0:N0} MB in {1}' -f ($done / 1MB), (Format-Seconds $watch)))
 }
 
-function Install-FromGitHub {
-    Write-Host "Looking up the newest $($app.name) on GitHub..."
+# ---------- installers fetched ahead ----------
+$slot = Join-Path $CacheDir ($Name -replace '[^\w.+-]', '_')
+$ready = Join-Path $slot 'ready'      # holds the name of the finished file
+$claim = Join-Path $slot 'claim'      # holds the process that is downloading
+function Request-Claim {
+    New-Item -ItemType Directory -Path $slot -Force | Out-Null
+    try {
+        $f = [IO.File]::Open($claim, 'CreateNew')
+        $bytes = [Text.Encoding]::ASCII.GetBytes("$PID")
+        $f.Write($bytes, 0, $bytes.Length); $f.Dispose(); $true
+    } catch { $false }
+}
+# the fetched file, waiting for a download that is still running
+function Get-Fetched {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath $ready)) {
+        if (-not (Test-Path -LiteralPath $claim)) { return }
+        $owner = Get-Content -LiteralPath $claim -ErrorAction SilentlyContinue
+        if (-not $owner -or $owner -eq "$PID" -or -not (Get-Process -Id $owner -ErrorAction SilentlyContinue) -or $watch.Elapsed.TotalMinutes -gt 15) { return }
+        Write-Host "Finishing the download... $(Format-Seconds $watch)"
+        Start-Sleep -Seconds 2
+    }
+    $file = Join-Path $slot (Get-Content -LiteralPath $ready -Encoding UTF8)
+    if (Test-Path -LiteralPath $file) { $file }
+}
+# only installers this script knows how to run silently by itself
+function Test-Fetchable { $app.args -or $app.file -match 'msi\$$' }
+# an .exe without known switches would not install: winget does that one itself
+function Test-Runnable([string]$File) { $File -match '\.msi$' -or $app.args }
+
+function Get-Release {
     $release = Invoke-RestMethod "https://api.github.com/repos/$($app.github.repo)/releases/latest" `
         -Headers @{ 'User-Agent' = 'Ultra-Setup' } -TimeoutSec 30
     $asset = $release.assets | Where-Object name -match $app.github.asset | Select-Object -First 1
     if (-not $asset) { throw "no matching file in release $($release.tag_name)" }
+    @{ tag = $release.tag_name; asset = $asset }
+}
+# one check is enough: GitHub's own checksum, or the publisher's signature when GitHub lists none
+function Confirm-Download($Asset, $Path) {
+    if ($Asset.digest -like 'sha256:*') {
+        if ((Get-FileHash -LiteralPath $Path).Hash -ne $Asset.digest.Substring(7)) { throw 'download does not match the checksum GitHub lists' }
+    } elseif (-not $app.allowUnsigned) {
+        $signature = (Get-AuthenticodeSignature -LiteralPath $Path).Status
+        if ($signature -ne 'Valid') { throw "signature check: $signature" }
+    }
+}
+function Invoke-Prefetch {
+    # an app Defender flags is only ever fetched inside its guarded folder, at install time
+    if ($app.defenderExclude -or (Test-Path -LiteralPath $ready)) { return }
+    if (-not $app.github -and -not ($app.winget -and (Test-Fetchable))) { return }
+    if (-not (Request-Claim)) { return }
+    try {
+        if ($app.github) {
+            $r = Get-Release
+            $file = $r.asset.name
+            Save-Url $r.asset.browser_download_url (Join-Path $slot $file) "$($app.name) $($r.tag)"
+            Confirm-Download $r.asset (Join-Path $slot $file)
+        } else {
+            $arguments = "download --id `"$($app.winget)`" -e --source winget --accept-source-agreements --accept-package-agreements --disable-interactivity -d `"$slot`""
+            if ($app.arch) { $arguments += " --architecture $($app.arch)" }
+            if ($app.scope) { $arguments += " --scope $($app.scope)" }
+            if (-not $app.args) { $arguments += ' --installer-type wix' }
+            $code = Invoke-Program (Get-Winget) $arguments 15 $null (Join-Path $slot 'winget.txt')
+            if ($code -ne 0) { throw "winget download: exit code $code" }
+            $file = (Get-ChildItem -LiteralPath $slot -File | Where-Object Extension -in '.exe', '.msi' | Select-Object -First 1).Name
+            if (-not $file -or -not (Test-Runnable $file)) { throw 'winget gave nothing that can be run from here' }
+        }
+        Set-Content -LiteralPath $ready -Value $file -Encoding UTF8
+        "Downloaded ahead: $($app.name)"
+    } catch {
+        "Could not download $($app.name) ahead: $($_.Exception.Message)"
+        Remove-Item -LiteralPath $slot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Install-FromGitHub {
+    $fetched = Get-Fetched
+    if ($fetched) { return Install-File $fetched $app.github.args }
+    Write-Host "Looking up the newest $($app.name) on GitHub..."
+    $r = Get-Release
+    $asset = $r.asset
     if ($Check) { Write-Host "  $($asset.name)"; return 0 }
     $hashed = $asset.digest -like 'sha256:*'
     if ($app.defenderExclude -and -not $hashed) { throw 'no checksum to verify, not running it with Defender excluded' }
@@ -168,14 +263,8 @@ function Install-FromGitHub {
     New-Item -ItemType Directory -Path $work -Force | Out-Null
     $path = Join-Path $work $asset.name
     try {
-        Save-Url $asset.browser_download_url $path "$($app.name) $($release.tag_name)"
-        # one check is enough: GitHub's own checksum, or the publisher's signature when GitHub lists none
-        if ($hashed) {
-            if ((Get-FileHash -LiteralPath $path).Hash -ne $asset.digest.Substring(7)) { throw 'download does not match the checksum GitHub lists' }
-        } elseif (-not $app.allowUnsigned) {
-            $signature = (Get-AuthenticodeSignature -LiteralPath $path).Status
-            if ($signature -ne 'Valid') { throw "signature check: $signature" }
-        }
+        Save-Url $asset.browser_download_url $path "$($app.name) $($r.tag)"
+        Confirm-Download $asset $path
         Install-File $path $app.github.args
     } finally { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
 }
@@ -186,6 +275,17 @@ function Get-LocalFile {
 
 $sources = @()
 if ($app.github) { $sources += @{ Label = 'GitHub'; Run = { Install-FromGitHub } } }
+# claiming it here tells the downloader to leave it alone; if that fails, it has it already
+$fetching = -not $Download -and -not $Check -and -not (Request-Claim)
+if ($app.winget) {
+    if ($fetching -and (Test-Fetchable)) {
+        $sources += @{ Label = 'winget (downloaded ahead)'; Run = {
+            $fetched = Get-Fetched
+            if (-not $fetched) { throw 'not downloaded ahead' }
+            Install-File $fetched $app.args
+        } }
+    }
+}
 if ($app.winget) { $sources += @{ Label = 'winget'; Run = { Install-WithWinget $app.winget 'winget' } } }
 if ($app.store)  { $sources += @{ Label = 'Microsoft Store'; Run = { Install-WithWinget $app.store 'msstore' } } }if ($app.file)   { $sources += @{ Label = 'your file'; Run = {
     $local = Get-LocalFile
@@ -197,6 +297,7 @@ if ($app.store)  { $sources += @{ Label = 'Microsoft Store'; Run = { Install-Wit
 # For an app Defender wrongly flags ("defenderExclude" in apps.json): the exception covers only its
 # program folder, plus a download folder that only administrators can write to, removed afterwards.
 $guardDir = "$env:ProgramFiles\Ultra-download"
+if ($Download) { Invoke-Prefetch; exit 0 }
 function Start-Guard {
     if (-not $app.defenderExclude -or $Check) { return }
     New-Item -ItemType Directory -Path $guardDir -Force | Out-Null
@@ -228,6 +329,7 @@ foreach ($s in $sources) {
         exit $result
     } catch {
         $failed += "$($s.Label): $($_.Exception.Message)"
+        if ($_.Exception.Message -eq 'not downloaded ahead') { $failed = @($failed | Select-Object -SkipLast 1); continue }
         if (-not $Check) { Write-Host "$($s.Label) did not work: $($_.Exception.Message)" }
         if ($Check) { "FAIL  $($s.Label): $($_.Exception.Message)" }
     }

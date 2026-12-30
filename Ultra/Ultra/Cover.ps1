@@ -24,7 +24,9 @@ function Test-Desktop {
     [bool](Get-Process -Name $DesktopProcess -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)
 }
 function Restore-Desktop {
-    Remove-ItemProperty -Path $ShellKey -Name Shell -ErrorAction SilentlyContinue
+    # RustyFiles may have been put here by setup: only a setting of our own is removed
+    $value = (Get-ItemProperty -Path $ShellKey -Name Shell -ErrorAction SilentlyContinue).Shell
+    if ($value -notmatch 'rustyfiles') { Remove-ItemProperty -Path $ShellKey -Name Shell -ErrorAction SilentlyContinue }
     if (-not (Test-Desktop)) { Start-Process $Explorer }
 }
 $swap = @{ value = $null; until = [DateTime]::MinValue; last = [DateTime]::MinValue }
@@ -79,6 +81,17 @@ try {
             if ($AsShell) {
                 if ($swap.value) {
                     if ((Get-Date) -ge $swap.until) { Complete-Swap }
+                    return
+                }
+                # setup left the desktop to you: start it if needed and get out of sight. The shell setting stays, so
+                # a power cut still comes back to setup first
+                $released = Join-Path (Split-Path $Heartbeat) 'released'
+                if ((Test-Path -LiteralPath $released) -and (Get-Item -LiteralPath $released).LastWriteTime -gt $started) {
+                    if (Test-Desktop) {
+                        if ($form.Visible) { $form.Hide() }
+                        if (Test-Path -LiteralPath (Join-Path (Split-Path $Heartbeat) 'done')) { $timer.Stop(); $form.Close() }
+                    }
+                    elseif (((Get-Date) - $swap.last).TotalSeconds -gt 15) { Start-DesktopBehind }
                     return
                 }
                 $handedBack = -not (Get-ItemProperty -Path $ShellKey -Name Shell -ErrorAction SilentlyContinue)
