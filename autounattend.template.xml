@@ -1331,6 +1331,25 @@ if ($User.Count) {
 # Done here, before any account exists, so nothing that happens at sign-in can get in first or cut it off:
 # the files are copied, a sign-in task is registered, and new profiles start with a black screen instead of
 # the desktop. Ultra removes all of this again when it is done.
+# Over the network there is no media to copy from: iVentoy fills in its address here when the PC boots.
+# From a USB or ISO the placeholders stay as they are and nothing is downloaded.
+function Get-UltraFromServer {
+    $server = '$$VT_SERVER_IP$$'
+    $port = '$$VT_HTTP_PORT$$'
+    if ($server.StartsWith('$')) { return }
+    $url = "http://${server}:$port/user/ultra/Ultra.zip"
+    $work = Join-Path $env:TEMP 'ultra-download'
+    $ProgressPreference = 'SilentlyContinue'
+    foreach ($try in 1..6) {
+        try {
+            New-Item -ItemType Directory -Path $work -Force | Out-Null
+            Invoke-WebRequest -Uri $url -OutFile "$work\Ultra.zip" -UseBasicParsing -TimeoutSec 600
+            Expand-Archive -LiteralPath "$work\Ultra.zip" -DestinationPath "$work\files" -Force
+            if (Test-Path "$work\files\Ultra\Ultra.ps1") { return "$work\files\Ultra" }
+        } catch { Note "Download from $url failed: $($_.Exception.Message)" }
+        Start-Sleep -Seconds 5
+    }
+}
 function Install-Ultra {
     $media = foreach ($d in [IO.DriveInfo]::GetDrives()) {
         if (-not $d.IsReady -or $d.Name -eq "$env:SystemDrive\" -or $d.DriveType -eq 'Network') { continue }
@@ -1339,7 +1358,8 @@ function Install-Ultra {
         }
     }
     $source = $media | Select-Object -First 1
-    if (-not $source) { Note 'Ultra not found on the media during setup; the first sign-in script will look again'; return }
+    if (-not $source) { $source = Get-UltraFromServer }
+    if (-not $source) { Note 'Ultra not found on the media or the server during setup; the first sign-in script will look again'; return }
 
     $dest = "$env:SystemDrive\tmp\Ultra"
     New-Item -ItemType Directory -Path $dest -Force | Out-Null

@@ -5,6 +5,5 @@
   "defaultApps": true,
   "lockScreen": true,
   "waitForSetupScriptsMinutes": 15,
-  "maxRestarts": 3,
   "password": "qwerty"
 }

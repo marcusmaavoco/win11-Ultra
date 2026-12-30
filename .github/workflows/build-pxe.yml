@@ -51,8 +51,9 @@ jobs:
           unzip -Z1 Ultra-PXE.zip > list.txt
           echo "files: $(wc -l < list.txt)"
           for f in user/scripts/autounattend.xml user/ultra/Ultra.zip user/ultra/Ultra/Cover.ps1 \
-                   user/ultra/Ultra/Ultra.ps1 user/ultra/Ultra/settings.json user/ultra/Ultra/Apps/apps.json \
+                   user/ultra/Ultra/Ultra.ps1 user/ultra/Ultra/Window.ps1 user/ultra/Ultra/settings.json user/ultra/Ultra/Apps/apps.json \
                    user/ultra/Ultra/Steps/AutoLogon.ps1 user/ultra/Ultra/Steps/Cleanup.ps1 \
+                   user/ultra/Ultra/Steps/OpenSsh.ps1 user/ultra/Ultra/Steps/Prefetch.ps1 \
                    user/ultra/Ultra/Debloat/Win11Debloat-Config.json; do
             grep -qxF "$f" list.txt || { echo "missing: $f"; exit 1; }
             echo "ok: $f"

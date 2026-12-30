@@ -1,26 +1,26 @@
 #Requires -Version 5.1
 <#
-  Ultra: restore point -> debloat -> apps, with a progress window.
-  Survives restarts. -DryRun shows the window and changes nothing on the PC.
+  Ultra: restore point -> debloat -> apps -> settings, with a progress window.
+  Carries on after a restart or power cut; it never restarts the PC itself. -DryRun shows the window and changes nothing on the PC.
 #>
 param(
     [switch]$DryRun,
-    [switch]$FakeRestart,      # DryRun only: pretend debloat needs a restart
     [string]$Snapshot          # DryRun only: save pictures of the window (<name> while running, <name>.done.png)
 )
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, WindowsBase
 
 $Root = $PSScriptRoot
 $Work = if ($DryRun) { Join-Path $env:TEMP 'ultra-dryrun' } else { $Root }
-$LogFile = Join-Path $Work 'Ultra.log'      # one log for the whole setup
+$LogDir = Join-Path $Work 'logs'
+$LogFile = Join-Path $LogDir 'Ultra.log'     # one log for the whole setup
 $RunDir = Join-Path $Work 'run'             # the running step writes here; it is moved into the log
 $StateFile = Join-Path $Work 'state.json'
 $TaskName = 'UltraResume'
-New-Item -ItemType Directory -Path $RunDir -Force | Out-Null
+New-Item -ItemType Directory -Path $RunDir, $LogDir -Force | Out-Null
 
 function Add-Log([string[]]$Lines) {
-    if ($Lines) { Add-Content -LiteralPath $LogFile -Value $Lines -Encoding UTF8 }
+    if ($Lines) { Add-Content -LiteralPath $LogFile -Value ($Lines -replace "`0") -Encoding UTF8 }
 }
 function Write-Log([string]$Text) { Add-Log ('{0:u} {1}' -f (Get-Date), $Text) }
 # programs write to their redirected output in the console's code page
@@ -116,19 +116,50 @@ public static class UltraLock {
 
 # ---------- settings and state ----------
 $Settings = Get-Content -LiteralPath (Join-Path $Root 'settings.json') -Raw | ConvertFrom-Json
-$State = @{ results = @{}; attempts = @{}; restarts = 0 }
+# a line for every start, and for a crash before the window is up: without these a failed resume leaves no trace
+Write-Log "Ultra started$(if (Test-Path -LiteralPath $StateFile) { ' again (resuming)' })"
+trap { Write-Log "ERROR at start: $_ $($_.ScriptStackTrace)"; break }
+$Resumed = -not $DryRun -and (Test-Path -LiteralPath $StateFile)
+$State = @{ results = @{}; attempts = @{}; restarts = 0; userOnce = [bool]$DryRun; firstLogon = $false; started = [DateTime]::UtcNow.Ticks }
 if (Test-Path -LiteralPath $StateFile) {
-    $saved = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json
-    foreach ($p in $saved.results.PSObject.Properties) { $State.results[$p.Name] = $p.Value }
-    foreach ($p in $saved.attempts.PSObject.Properties) { $State.attempts[$p.Name] = $p.Value }
-    $State.restarts = $saved.restarts
+    try {
+        $saved = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($p in $saved.results.PSObject.Properties) { $State.results[$p.Name] = $p.Value }
+        foreach ($p in $saved.attempts.PSObject.Properties) { $State.attempts[$p.Name] = $p.Value }
+        $State.restarts = [int]$saved.restarts
+        if ($saved.userOnce) { $State.userOnce = $true }
+        if ($saved.firstLogon) { $State.firstLogon = $true }
+        if ($saved.started) { $State.started = [long]$saved.started }
+    } catch { Write-Log "The saved progress was damaged, starting the steps over: $($_.Exception.Message)" }
 }
+# written through to the disk, so that pulling the power cannot leave an empty file
 function Save-State {
     $tmp = "$StateFile.tmp"
-    $State | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tmp -Encoding UTF8
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($State | ConvertTo-Json -Depth 5))
+    $file = [IO.File]::Create($tmp)
+    try { $file.Write($bytes, 0, $bytes.Length); $file.Flush($true) } finally { $file.Dispose() }
     Move-Item -LiteralPath $tmp -Destination $StateFile -Force
 }
+function Sync-Disk {
+    if ($DryRun) { return }
+    try {
+        [Microsoft.Win32.Registry]::CurrentUser.Flush(); [Microsoft.Win32.Registry]::LocalMachine.Flush()
+        Write-VolumeCache -DriveLetter $env:SystemDrive.Substring(0, 1)
+    } catch { Write-Log "Could not flush to disk: $($_.Exception.Message)" }
+}
 
+# The answer file's own account script (dark mode, wallpaper, Explorer restart) is queued as a RunOnce entry,
+# which Windows runs some time after the desktop is up: in the middle of setup. Ultra takes it over.
+$UserOnce = 'C:\Windows\Setup\Scripts\UserOnce.ps1'
+if ($Resumed -and -not (Test-Path (Join-Path $Root 'firstlogon-done')) -and (Test-Path 'C:\Windows\Setup\Scripts\FirstLogon.ps1')) { $State.firstLogon = $true }
+if (-not $DryRun) {
+    $runOnce = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+    $queued = (Get-ItemProperty -Path $runOnce -Name UnattendedSetup -ErrorAction SilentlyContinue).UnattendedSetup
+    if ($queued -match 'UserOnce\.ps1') {
+        $State.userOnce = $true; Save-State
+        Remove-ItemProperty -Path $runOnce -Name UnattendedSetup
+    }
+}
 # ---------- steps ----------
 function New-Step($Id, $Stage, $Name, $Arguments, $Minutes, $Skip, $Exe = 'powershell.exe') {
     [pscustomobject]@{ Id = $Id; Stage = $Stage; Name = $Name; Args = $Arguments; Minutes = $Minutes; Skip = $Skip; Exe = $Exe }
@@ -136,8 +167,20 @@ function New-Step($Id, $Stage, $Name, $Arguments, $Minutes, $Skip, $Exe = 'power
 function PsFile([string]$Path, [string]$Extra = '') { "-NoProfile -ExecutionPolicy Bypass -File `"$Path`" $Extra" }
 
 $Steps = New-Object Collections.ArrayList
+# the three main steps the window shows
+$Debloat = 'Debloat and essentials'
+$Defaults = 'Settings and defaults'
 if ($Settings.restorePoint) {
-    [void]$Steps.Add((New-Step 'restore' 'Safety' 'Registry backup and restore point' (PsFile "$Root\Steps\RestorePoint.ps1") 15 $null))
+    [void]$Steps.Add((New-Step 'restore' $Debloat 'Registry backup and restore point' (PsFile "$Root\Steps\RestorePoint.ps1") 15 $null))
+}
+
+$FirstLogon = 'C:\Windows\Setup\Scripts\FirstLogon.ps1'
+$FirstLogonDone = Join-Path $Root 'firstlogon-done'     # written by Launcher.ps1, the last of those scripts
+if ($State.firstLogon) {
+    [void]$Steps.Add((New-Step 'firstlogon' $Debloat 'Finish first sign-in scripts' (PsFile $FirstLogon) 20 $null))
+}
+if ($State.userOnce) {
+    [void]$Steps.Add((New-Step 'useronce' $Debloat 'Account settings (dark mode)' (PsFile $UserOnce) 10 $null))
 }
 
 $w11 = "$Root\Debloat\Win11Debloat\Win11Debloat.ps1"
@@ -162,7 +205,8 @@ if ($Settings.win11Debloat) {
             $keep = @($c.Deployment | Where-Object Name -in 'SkipRegistryBackup', 'RestartExplorer')
             # Windows features need a restart, so they are held back for the last step
             $features = @($c.Tweaks | Where-Object { $_.Value -and $_.Name -in $featureNames })
-            $c.Tweaks = @($c.Tweaks | Where-Object Name -notin $featureNames)
+            # window animations stay on (the preview when a window is moved or snapped), whatever the config says
+            $c.Tweaks = @($c.Tweaks | Where-Object Name -notin ($featureNames + 'DisableAnimations'))
             if ($features.Count) {
                 $f = [ordered]@{ Version = $c.Version; Tweaks = $features }
                 if ($keep.Count) { $f.Deployment = $keep }
@@ -181,10 +225,11 @@ if ($Settings.win11Debloat) {
             $skip = $skipNew = 'Win11Debloat-Config.json could not be read'
         }
     }
-    [void]$Steps.Add((New-Step 'win11debloat' 'Debloat' 'Win11Debloat (this user and PC)' (PsFile $w11 "-CLI -Silent -Config `"$userCfg`"") 45 $skip))
-    [void]$Steps.Add((New-Step 'win11debloat-new' 'Debloat' 'Win11Debloat (new users)' (PsFile $w11 "-CLI -Silent -Sysprep -Config `"$newCfg`"") 45 $skipNew))
-    [void]$Steps.Add((New-Step 'checkapps' 'Debloat' 'Check removed apps' (PsFile "$Root\Steps\CheckRemovedApps.ps1" "-Config `"$w11cfg`"") 10 $skip))
+    [void]$Steps.Add((New-Step 'win11debloat' $Debloat 'Win11Debloat (this user and PC)' (PsFile $w11 "-CLI -Silent -Config `"$userCfg`"") 45 $skip))
+    [void]$Steps.Add((New-Step 'win11debloat-new' $Debloat 'Win11Debloat (new users)' (PsFile $w11 "-CLI -Silent -Sysprep -Config `"$newCfg`"") 45 $skipNew))
+    [void]$Steps.Add((New-Step 'checkapps' $Debloat 'Check removed apps' (PsFile "$Root\Steps\CheckRemovedApps.ps1" "-Config `"$w11cfg`"") 10 $skip))
 }
+[void]$Steps.Add((New-Step 'openssh' $Debloat 'OpenSSH server' (PsFile "$Root\Steps\OpenSsh.ps1") 10 $null))
 if ($Settings.apps) {
     $apps = @(Get-Content -LiteralPath "$Root\Apps\apps.json" -Raw | ConvertFrom-Json | ForEach-Object { $_ } |
         Where-Object { $_.enabled -ne $false } | Where-Object {
@@ -194,114 +239,55 @@ if ($Settings.apps) {
             if (-not $there) { Write-Log "$($_.name): not listed, no installer in Apps\Installers" }
             $there
         })
+    function Add-App($App, $Stage) {
+        [void]$Steps.Add((New-Step "app:$($App.name)" $Stage $App.name (PsFile "$Root\Steps\InstallApp.ps1" "-Name `"$($App.name)`"") 60 $null))
+    }
     if (-not $apps) { [void]$Steps.Add((New-Step 'apps' 'Apps' 'App installs' '' 0 'The app list is empty')) }
-    else { [void]$Steps.Add((New-Step 'winget' 'Apps' 'Prepare winget' (PsFile "$Root\Steps\SetupWinget.ps1") 20 $null)) }
+    else { [void]$Steps.Add((New-Step 'winget' $Debloat 'Prepare winget' (PsFile "$Root\Steps\SetupWinget.ps1") 20 $null)) }
+    # wanted right away: part of the first main step, with RustyFiles taking over folders at once
+    foreach ($app in $apps | Where-Object early) { Add-App $app $Debloat }
+    if ($Settings.defaultApps -and ($apps | Where-Object name -eq 'RustyFiles')) {
+        [void]$Steps.Add((New-Step 'filemanager' $Debloat 'RustyFiles for folders' (PsFile "$Root\Steps\SetDefaultApps.ps1" '-FileManagerOnly') 5 $null))
+    }
     # libraries first, apps may depend on them
     foreach ($category in 'Libraries', 'Apps') {
-        foreach ($app in $apps | Where-Object category -eq $category) {
-            [void]$Steps.Add((New-Step "app:$($app.name)" $category $app.name (PsFile "$Root\Steps\InstallApp.ps1" "-Name `"$($app.name)`"") 60 $null))
-        }
+        foreach ($app in $apps | Where-Object { $_.category -eq $category -and -not $_.early }) { Add-App $app 'Apps' }
     }
 }
 if ($Settings.apps -and $Settings.defaultApps) {
-    [void]$Steps.Add((New-Step 'defaults' 'Finish' 'Default apps' (PsFile "$Root\Steps\SetDefaultApps.ps1") 5 $null))
+    [void]$Steps.Add((New-Step 'defaults' $Defaults 'Default apps' (PsFile "$Root\Steps\SetDefaultApps.ps1") 5 $null))
 }
-[void]$Steps.Add((New-Step 'cleanup' 'Finish' 'Tidy startup, taskbar, desktop' '' 10 $null))
+[void]$Steps.Add((New-Step 'cleanup' $Defaults 'Tidy startup, taskbar, desktop' '' 10 $null))
 if ($features.Count) {
-    [void]$Steps.Add((New-Step 'features' 'Finish' 'Windows features (Sandbox, Linux)' (PsFile $w11 "-CLI -Silent -Config `"$featureCfg`"") 30 $null))
+    [void]$Steps.Add((New-Step 'features' $Defaults 'Windows features (Sandbox, Linux)' (PsFile $w11 "-CLI -Silent -Config `"$featureCfg`"") 30 $null))
 }
 
-# ---------- window: looks like a PowerShell console ----------
-function Get-Color([string]$Hex) { [Drawing.ColorTranslator]::FromHtml($Hex) }
-$Colors = @{
-    back = Get-Color '#0C0C0C'; text = Get-Color '#CCCCCC'; dim = Get-Color '#767676'; head = Get-Color '#61D6D6'
-    ok = Get-Color '#16C60C'; warn = Get-Color '#F9F1A5'; fail = Get-Color '#E74856'; run = Get-Color '#F2F2F2'
+# written by the Default apps step: RustyFiles takes Explorer's place from the next sign-in
+$ShellMarker = Join-Path $Work 'rustyfiles-shell'
+function Get-NewShell {
+    if ($DryRun -or -not (Test-Path -LiteralPath $ShellMarker)) { return }
+    $guard = Get-Content -LiteralPath $ShellMarker -Encoding UTF8
+    if ($guard -and (Test-Path -LiteralPath $guard)) { "`"$guard`"" }
 }
-$Brushes = @{}; foreach ($k in @($Colors.Keys)) { $Brushes[$k] = New-Object Drawing.SolidBrush($Colors[$k]) }
-$Font = New-Object Drawing.Font('Consolas', 11)
-$TextFormat = New-Object Drawing.StringFormat([Drawing.StringFormat]::GenericTypographic)
-$TextFormat.FormatFlags = $TextFormat.FormatFlags -bor [Drawing.StringFormatFlags]::NoWrap -bor [Drawing.StringFormatFlags]::MeasureTrailingSpaces
-$TextFormat.Trimming = 'Character'
+# signed in with RustyFiles as the shell: there is no Windows taskbar to hide or show
+$RustyShell = $Resumed -and (Get-NewShell) -and
+    -not (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq (Get-Process -Id $PID).SessionId)
 
-$Form = New-Object Windows.Forms.Form
-$Form.Text = 'Ultra setup'
-$Form.BackColor = $Colors.back
-$Form.Font = $Font
-# repaint without flicker
-[Windows.Forms.Form].GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic').SetValue($Form, $true, $null)
-if ($DryRun) {
-    $Form.ClientSize = New-Object Drawing.Size(1024, 720); $Form.StartPosition = 'CenterScreen'
-    $Form.Text += ' (dry run - nothing is changed)'
-} else {
-    $Form.FormBorderStyle = 'None'; $Form.StartPosition = 'Manual'; $Form.TopMost = $true
-    $Form.Bounds = [Windows.Forms.SystemInformation]::VirtualScreen
-}
+. "$Root\Window.ps1"
 
 $Rows = @{}
 foreach ($s in $Steps) { $Rows[$s.Id] = @{ stage = $s.Stage; name = $s.Name; result = 'Waiting'; detail = '' } }
-$View = @{ title = 'Setting up Windows. Please do not turn off the PC.'; status = '' }
-
-$Form.Add_Paint({
-    param($sender, $e)
-    $g = $e.Graphics
-    $g.TextRenderingHint = 'ClearTypeGridFit'
-    $line = $Font.GetHeight($g) + 3
-    $char = $g.MeasureString('0000000000', $Font, 10000, $TextFormat).Width / 10
-    $left = 32.0; $width = $Form.ClientSize.Width - 2 * $left
-    $write = { param($text, $color, $x, $y, $w)
-        $g.DrawString($text, $Font, $Brushes[$color], (New-Object Drawing.RectangleF($x, $y, $w, $line)), $TextFormat) }
-
-    & $write $View.title 'run' $left 20 $width
-    $done = @($Rows.Values | Where-Object { $_.result -notin 'Waiting', 'Running' }).Count
-    $cells = 40
-    $filled = [int][Math]::Floor($cells * $done / [Math]::Max($Rows.Count, 1))
-    & $write ('[{0}{1}] {2}/{3}' -f ('#' * $filled), ('.' * ($cells - $filled)), $done, $Rows.Count) 'head' $left (20 + $line) $width
-    & $write $View.status 'text' $left (20 + 2 * $line) $width
-
-    # the list, scrolled so the current step stays in sight
-    $list = New-Object Collections.ArrayList
-    $stage = ''; $current = -1
-    foreach ($s in $Steps) {
-        $row = $Rows[$s.Id]
-        if ($row.stage -ne $stage) { $stage = $row.stage; [void]$list.Add(@{ head = "== $stage" }) }
-        [void]$list.Add($row)
-        if ($current -lt 0 -and $row.result -in 'Waiting', 'Running') { $current = $list.Count - 1 }
-    }
-    $top = 20 + 3.5 * $line
-    $room = [int][Math]::Floor(($Form.ClientSize.Height - $top - 12) / $line)
-    if ($current -lt 0) { $current = $list.Count - 1 }
-    $first = [Math]::Max(0, [Math]::Min($current - [int]($room * 0.6), $list.Count - $room))
-    $y = $top
-    for ($i = $first; $i -lt [Math]::Min($list.Count, $first + $room); $i++) {
-        $item = $list[$i]
-        if ($item.head) { & $write $item.head 'head' $left $y $width }
-        else {
-            $mark, $color = switch ($item.result) {
-                'Done' { '[ OK ]', 'ok' } 'Failed' { '[FAIL]', 'fail' } 'Partly' { '[PART]', 'warn' }
-                'Skipped' { '[SKIP]', 'dim' } 'Running' { '[ >> ]', 'warn' } default { '[    ]', 'dim' } }
-            $name = if ($item.result -eq 'Waiting') { 'dim' } elseif ($item.result -eq 'Running') { 'run' } else { 'text' }
-            & $write $mark $color ($left + 2 * $char) $y (7 * $char)
-            & $write $item.name $name ($left + 10 * $char) $y (33 * $char)
-            & $write $item.detail $(if ($item.result -eq 'Running') { 'run' } else { 'dim' }) ($left + 44 * $char) $y ($width - 44 * $char)
-        }
-        $y += $line
-    }
-})
-$Form.Add_Resize({ $Form.Invalidate() })
+$View = @{ title = 'Please do not turn off the PC'; status = '' }
+if ($Resumed) { $View = @{ title = 'Welcome back. Please do not turn off the PC.'; status = 'Picking up where setup left off...' } }
 
 function Show-Result($Id, $Result, $Detail) {
     $row = $Rows[$Id]; if (-not $row) { return }
-    $row.result = $Result; $row.detail = "$Detail"; $Form.Invalidate()
+    $row.result = $Result; $row.detail = "$Detail"; Update-Window
 }
 function Set-Result($Id, $Result, $Detail) {
     $State.results[$Id] = @{ result = $Result; detail = "$Detail" }
     Save-State; Show-Result $Id $Result $Detail
     Write-Log "$Id : $Result $Detail"
-}
-function Save-Picture([string]$Path) {
-    $bmp = New-Object Drawing.Bitmap($Form.Width, $Form.Height)
-    $Form.DrawToBitmap($bmp, (New-Object Drawing.Rectangle(0, 0, $Form.Width, $Form.Height)))
-    $bmp.Save($Path); $bmp.Dispose()
 }
 # ---------- lock, resume task, cleanup ----------
 $PolicyKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System'
@@ -315,10 +301,31 @@ function Enable-Lock {
 function Disable-Lock {
     if ($DryRun) { return }
     [UltraLock]::Off()
-    [UltraLock]::Taskbar($true)
+    if (-not $RustyShell) { [UltraLock]::Taskbar($true) }
     Remove-ItemProperty -Path $PolicyKey -Name DisableTaskMgr -ErrorAction SilentlyContinue
     [void][UltraLock]::SetThreadExecutionState([uint32]2147483648)
-    $Form.TopMost = $false
+    if ($Ui.window) { $Ui.window.Topmost = $false }
+}
+# Only the first main step holds the screen. From the second on the PC is yours while setup carries on;
+# it is still kept awake.
+function Open-Desktop {
+    if ($Run.free) { return }
+    $Run.free = $true
+    if ($DryRun) { return }
+    [UltraLock]::Off()
+    if (-not $RustyShell) { [UltraLock]::Taskbar($true) }
+    Remove-ItemProperty -Path $PolicyKey -Name DisableTaskMgr -ErrorAction SilentlyContinue
+    [void][UltraLock]::SetThreadExecutionState([uint32]2147483651)
+    Set-Content -LiteralPath "$Root\released" -Value '' -ErrorAction SilentlyContinue    # Cover.ps1 steps aside
+}
+# the window of the step that is starting
+function Show-Stage([string]$Stage) {
+    if ($View.stage -eq $Stage) { return }
+    $View.stage = $Stage
+    if ($Stage -eq $Debloat) { return }     # the full screen it started with
+    Open-Desktop
+    $View.title = 'You can use the PC'
+    Open-Window $false
 }
 # After a restart or a forced power-off, sign-in shows a black screen and Ultra instead of the desktop
 $ShellKey = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
@@ -328,7 +335,9 @@ function Enable-Shell {
 }
 function Disable-Shell {
     if ($DryRun) { return }
-    Remove-ItemProperty -Path $ShellKey -Name Shell -ErrorAction SilentlyContinue   # Cover.ps1 then starts Explorer
+    $new = Get-NewShell
+    if ($new) { Set-ItemProperty -Path $ShellKey -Name Shell -Value $new }
+    else { Remove-ItemProperty -Path $ShellKey -Name Shell -ErrorAction SilentlyContinue }   # Cover.ps1 then starts Explorer
 }
 function Register-Resume {
     if ($DryRun) { return }
@@ -348,6 +357,13 @@ function Disable-SignIn {
 }
 function Unregister-Resume {
     if ($DryRun) { return }
+    Set-Content -LiteralPath "$Root\done" -Value '' -ErrorAction SilentlyContinue
+    # the black screen was also put into the profile new accounts are copied from
+    foreach ($line in 'load HKU\UltraDefault C:\Users\Default\NTUSER.DAT',
+                      'delete "HKU\UltraDefault\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" /v Shell /f',
+                      'unload HKU\UltraDefault') {
+        Start-Process reg.exe -ArgumentList $line -WindowStyle Hidden -Wait
+    }
     Disable-SignIn
     Disable-Shell
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
@@ -359,9 +375,9 @@ function Test-RebootPending {
 }
 
 # ---------- engine ----------
-$Run = @{ phase = 'wait'; proc = $null; step = $null; started = $null; reboot = $false; quiet = 0
+$Run = @{ phase = 'wait'; proc = $null; step = $null; started = $null; reboot = $false; prefetch = $null; free = $false
           offset = 0; last = ''; startAt = $null
-          waitStart = Get-Date; lastPoll = [DateTime]::MinValue; lastBeat = [DateTime]::MinValue; canClose = $false }
+          begun = Get-Date; lastPoll = [DateTime]::MinValue; lastBeat = [DateTime]::MinValue; canClose = $false }
 
 function Stop-Child {
     if ($Run.proc -and -not $Run.proc.HasExited) { & taskkill.exe /PID $Run.proc.Id /T /F 2>&1 | Out-Null }
@@ -374,27 +390,40 @@ function Restart-Desktop {
     Get-Process StartMenuExperienceHost, explorer -ErrorAction SilentlyContinue |
         Where-Object SessionId -eq $session | Stop-Process -Force -ErrorAction SilentlyContinue
 }
-# success or failure, the window closes at once; the log has the details
-function Complete-Run([string]$Message) {
-    $Run.phase = 'finished'; $Run.canClose = $true
-    Unregister-Resume; Restart-Desktop; Disable-Lock
+function Get-Summary {
     $all = @($State.results.Values)
-    $summary = 'Done: {0}   Partly: {1}   Failed: {2}   Skipped: {3}' -f `
+    'Done: {0}   Partly: {1}   Failed: {2}   Skipped: {3}' -f `
         @($all | Where-Object result -eq 'Done').Count, @($all | Where-Object result -eq 'Partly').Count,
         @($all | Where-Object result -eq 'Failed').Count, @($all | Where-Object result -eq 'Skipped').Count
-    Write-Log "$Message $summary"
-    if ($DryRun -and $Snapshot) { $View.title = $Message; $View.status = $summary; Save-Picture "$Snapshot.done.png" }
-    $Form.Close()
 }
-function Restart-ForStep {
-    $Run.phase = 'restarting'; $Run.canClose = $true
-    $State.restarts++; Save-State
-    $View.status = 'Restarting to finish changes. Setup continues after you sign in.'; $Form.Invalidate()
-    Write-Log 'Restarting'
-    Disable-SignIn
-    Disable-Lock
-    if ($DryRun) { $Form.Close(); return }
-    & shutdown.exe /r /t 10 /c 'Setup will continue after restart.' | Out-Null
+# Windows' own setup logs, next to ours
+function Save-SetupLogs {
+    if ($DryRun) { return }
+    Copy-Item -Path 'C:\Windows\Setup\Scripts\*.log', "$env:TEMP\UserOnce.log" -Destination $LogDir -Force -ErrorAction SilentlyContinue
+}
+# success or failure, the window closes at once; the log has the details
+function Get-RestartList {
+    if ($State.results['features'].result -in 'Done', 'Partly') { 'Windows Sandbox and Linux (WSL)' }
+    if ((Get-NewShell) -or ($DryRun -and $State.results.ContainsKey('filemanager'))) { 'RustyFiles in place of Explorer' }
+    elseif ($Run.reboot -or (Test-RebootPending)) { 'Changes Windows applies at a restart' }
+}
+function Complete-Run([string]$Message, [switch]$Success) {
+    $Run.phase = 'finished'
+    Stop-Prefetch
+    # someone using the PC keeps their Explorer windows
+    if (-not $Run.free) { Restart-Desktop }
+    Unregister-Resume; Disable-Lock
+    $summary = Get-Summary
+    Write-Log "$Message $summary   Total time $(Get-Elapsed)"
+    $restart = @(if ($Success) { Get-RestartList })
+    if ($restart) { Write-Log "Restart the PC to finish: $($restart -join ', ')" }
+    Save-SetupLogs
+    # nothing to restart for, or it went wrong: close at once. Otherwise say so for a few seconds first
+    if (-not $restart -or -not $Ui.window) { Close-Ui; return }
+    $View.finished = $true; $View.restart = $restart; $View.status = $summary
+    Update-Window
+    if ($DryRun -and $Snapshot) { Save-Picture "$Snapshot.done.png" }
+    $Run.closeAt = (Get-Date).AddSeconds(10)
 }
 # lines that only repeat a counter are shown in the window but not logged
 $Ticking = 'MB/s\s*$|\.\.\. \d+ s\s*$'
@@ -424,19 +453,37 @@ function Close-Output {
     if (-not $DryRun) { Remove-Item -LiteralPath "$Root\Debloat\Win11Debloat\Logs" -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+# downloads the installers ahead while the others install
+function Start-Prefetch {
+    if ($DryRun -or $Run.prefetch -or -not (Test-Path "$Root\Steps\Prefetch.ps1")) { return }
+    $Run.prefetch = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList (PsFile "$Root\Steps\Prefetch.ps1") `
+        -RedirectStandardOutput "$RunDir\prefetch.out" -RedirectStandardError "$RunDir\prefetch.err"
+}
+function Stop-Prefetch {
+    if (-not $Run.prefetch) { return }
+    if (-not $Run.prefetch.HasExited) { & taskkill.exe /PID $Run.prefetch.Id /T /F 2>&1 | Out-Null }
+    $Run.prefetch = $null
+    Add-Log (@('--- downloads ahead ---') + @(Get-Content -LiteralPath "$RunDir\prefetch.out", "$RunDir\prefetch.err" -ErrorAction SilentlyContinue | Where-Object { $_.Trim() }))
+    Remove-Item -LiteralPath "$Root\cache", "$RunDir\prefetch.out", "$RunDir\prefetch.err" -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 function Start-Step($s) {
     $State.attempts[$s.Id] = 1 + [int]$State.attempts[$s.Id]; Save-State
+    Show-Stage $s.Stage
     Show-Result $s.Id 'Running' ''
-    $View.status = "$($s.Stage): $($s.Name)"
+    $View.status = ''; Update-Window
     Add-Log @('', "==================== $($s.Stage): $($s.Name)  $('{0:u}' -f (Get-Date)) ====================")
     $exe = $s.Exe; $arguments = $s.Args
     if ($s.Id -eq 'cleanup') {
-        $since = if (Test-Path -LiteralPath $LogFile) { (Get-Item -LiteralPath $LogFile).CreationTime.Ticks } else { 0 }
+        # the desktop list is saved just before the installs; the log is older than the sign-in
+        $since = if (Test-Path -LiteralPath $DesktopList) { (Get-Item -LiteralPath $DesktopList).LastWriteTime.Ticks } else { 0 }
         $arguments = PsFile "$Root\Steps\Cleanup.ps1" "-Since $since -KeepList `"$DesktopList`""
+        if ($Run.free) { $arguments += ' -InUse' }
     }
     if ($DryRun) {
         $sample = switch -regex ($s.Id) {
-            'ArtCraft' { "'[3/17] VectorCraft: Downloading VectorCraft v1.4.0: 41 MB of 96 MB (43%) at 18.2 MB/s'; Start-Sleep 3; '17 of 17 ArtCraft apps installed'"; break }
+            'app:Google' { "'Downloading: 45 MB of 120 MB (38%) at 21.4 MB/s'; Start-Sleep 3; 'Installed from winget'"; break }
+            'ArtCraft' { "'[2/2] FilmCraft: Downloading FilmCraft v1.4.0: 41 MB of 96 MB (43%) at 18.2 MB/s'; Start-Sleep 3; '2 of 2 ArtCraft apps installed'"; break }
             '^app:'    { "'Downloading: 45 MB of 120 MB (38%) at 21.4 MB/s'; Start-Sleep -Milliseconds 700; 'Installed from GitHub in 38 s (download 120 MB in 12 s, install 26 s)'" }
             default    { "Start-Sleep -Milliseconds 400; 'dry run'" }
         }
@@ -454,6 +501,9 @@ function Complete-Step {
     $s = $Run.step; $code = $Run.proc.ExitCode; $Run.proc = $null
     Close-Output
     $last = $Run.last
+    if ($s.Id -eq 'firstlogon') { Register-Resume }
+    if ($s.Id -eq 'winget') { Start-Prefetch }
+    if ($s.Id -eq 'cleanup') { Stop-Prefetch }
     switch ($code) {
         0 { Set-Result $s.Id 'Done' $last }
         2 { Set-Result $s.Id 'Partly' $last }
@@ -465,7 +515,6 @@ function Complete-Step {
             } else { Set-Result $s.Id 'Failed' "Exit code $code. $last" }
         }
     }
-    if ($FakeRestart -and $DryRun -and $s.Id -eq 'checkapps' -and $State.restarts -eq 0) { $Run.reboot = $true }
 }# what is on the desktop before anything is installed; kept across restarts
 $DesktopList = Join-Path $Work 'desktop-before.txt'
 function Save-DesktopList {
@@ -483,35 +532,37 @@ function Show-Progress {
     Move-Output
     $s = $Run.step
     $ran = (Get-Date) - $Run.started
-    $View.status = '{0}: {1}   ({2}:{3:00})' -f $s.Stage, $s.Name, [int][Math]::Floor($ran.TotalMinutes), $ran.Seconds
-    if ($Run.last) { $Rows[$s.Id].detail = $Run.last; $View.status += "   $($Run.last)" }
-    $Form.Invalidate()
-}function Invoke-Tick {
+    $View.status = '{0}   ({1}:{2:00})' -f $s.Name, [int][Math]::Floor($ran.TotalMinutes), $ran.Seconds
+    if ($Run.last) { $Rows[$s.Id].detail = $Run.last }
+    Update-Window
+}
+function Invoke-Tick {
     # tells Cover.ps1 that Ultra is on screen and alive
     if (-not $DryRun -and ((Get-Date) - $Run.lastBeat).TotalSeconds -ge 2) {
         $Run.lastBeat = Get-Date
+        if ($Run.free) { Set-Content -LiteralPath "$Root\released" -Value '' -ErrorAction SilentlyContinue }
         Set-Content -LiteralPath "$Root\alive" -Value '' -ErrorAction SilentlyContinue
     }
     if (-not $DryRun -and $Run.phase -in 'wait', 'run') {
         if ([UltraLock]::UnlockRequested) {
+            # someone wants out: they keep Explorer
+            Remove-Item -LiteralPath $ShellMarker -Force -ErrorAction SilentlyContinue
             Stop-Child; Complete-Run 'Stopped with the unlock keys. Some steps did not run.'; return
         }
-        if ($Settings.lockScreen) { [UltraLock]::Taskbar($false); [UltraLock]::Front($Form.Handle) }
+        if ($Settings.lockScreen -and -not $Run.free) {
+            if (-not $RustyShell) { [UltraLock]::Taskbar($false) }
+            [UltraLock]::Front((Get-WindowHandle))
+        }
     }
     switch ($Run.phase) {
+        'finished' { if ($Run.closeAt -and (Get-Date) -ge $Run.closeAt) { $Timer.Stop(); Close-Ui }; return }
         'wait' {
-            if ($Run.startAt) {
-                $left = [int][Math]::Ceiling(($Run.startAt - (Get-Date)).TotalSeconds)
-                if ($left -gt 0) { $View.status = "Starting in $left s"; $Form.Invalidate() }
-                else { Save-DesktopList; Enable-Shell; $Run.phase = 'run' }
-                return
-            }
-            if (((Get-Date) - $Run.lastPoll).TotalSeconds -lt $(if ($DryRun) { 0 } else { 5 })) { return }
-            $Run.lastPoll = Get-Date
-            $View.status = 'Waiting for Windows sign-in scripts to finish...'; $Form.Invalidate()
-            if (Test-SchneegansBusy) { $Run.quiet = 0 } else { $Run.quiet++ }
-            $late = ((Get-Date) - $Run.waitStart).TotalMinutes -gt $Settings.waitForSetupScriptsMinutes
-            if ($Run.quiet -ge 3 -or $late) { $Run.startAt = (Get-Date).AddSeconds(5) }
+            # no waiting for the sign-in scripts: only the countdown (cleanup and restart wait for them)
+            if (-not $Run.startAt) { $Run.startAt = (Get-Date).AddSeconds(5) }
+            $left = [int][Math]::Ceiling(($Run.startAt - (Get-Date)).TotalSeconds)
+            if ($left -gt 0) { $View.status = "Starting in $left s"; Update-Window }
+            else { Save-DesktopList; Register-Resume; $Run.phase = 'run' }
+            return
         }
         'run' {
             if ($Run.proc) {
@@ -523,12 +574,14 @@ function Show-Progress {
                 return
             }
             $next = $Steps | Where-Object { -not $State.results.ContainsKey($_.Id) } | Select-Object -First 1
-            # restart only after every step, so signing in by hand is the very last thing
-            if (-not $next -and $Run.step -and ($Run.reboot -or (Test-RebootPending))) {
-                if ($State.restarts -lt $Settings.maxRestarts) { Restart-ForStep; return }
-                Write-Log 'Restart limit reached'
+            # these close apps or restart: not while Windows' own sign-in scripts are still at work
+            if (($next.Id -in 'cleanup', 'features' -or -not $next) -and
+                ((Get-Date) - $Run.begun).TotalMinutes -lt $Settings.waitForSetupScriptsMinutes) {
+                if (((Get-Date) - $Run.lastPoll).TotalSeconds -lt 3) { return }
+                $Run.lastPoll = Get-Date
+                if (Test-SchneegansBusy) { $View.status = 'Waiting for Windows sign-in scripts to finish...'; Update-Window; return }
             }
-            if (-not $next) { Complete-Run 'Setup finished. Windows is ready.'; return }
+            if (-not $next) { Complete-Run 'Setup finished. Windows is ready.' -Success; return }
             if ($next.Skip) { Set-Result $next.Id 'Skipped' $next.Skip; return }
             if ([int]$State.attempts[$next.Id] -ge 2) { Set-Result $next.Id 'Failed' 'Interrupted twice, not retried'; return }
             Start-Step $next
@@ -536,15 +589,17 @@ function Show-Progress {
     }
 }
 
-$Form.Add_FormClosing({ param($sender, $e) if (-not $Run.canClose -and -not $DryRun) { $e.Cancel = $true } })
-
-$Timer = New-Object Windows.Forms.Timer
-$Timer.Interval = 500
+$Timer = New-Object Windows.Threading.DispatcherTimer
+$Timer.Interval = [TimeSpan]::FromMilliseconds(500)
 $Timer.Add_Tick({
     try {
         Invoke-Tick
         if ($DryRun -and $Snapshot) {
-            if (-not $Run.shot -and $Run.step.Id -eq 'app:ArtCraft' -and $Run.last) { Save-Picture $Snapshot; $Run.shot = $true }
+            foreach ($shot in @{ 'app:Google Chrome' = 'first'; 'app:ArtCraft' = 'apps' }.GetEnumerator()) {
+                if (-not $Run["shot$($shot.Value)"] -and $Run.step.Id -eq $shot.Key -and $Run.last) {
+                    Save-Picture "$Snapshot.$($shot.Value).png"; $Run["shot$($shot.Value)"] = $true
+                }
+            }
         }
     } catch {
         Write-Log "ERROR: $_ $($_.ScriptStackTrace)"
@@ -558,10 +613,26 @@ try {
     foreach ($s in $Steps) {
         if ($State.results.ContainsKey($s.Id)) { Show-Result $s.Id $State.results[$s.Id].result $State.results[$s.Id].detail }
     }
-    Register-Resume
-    if ($State.results.Count) { Enable-Shell; $Run.phase = 'run' }
-    $Form.Add_Shown({ Enable-Lock; $Form.Activate(); $Timer.Start() })
-    [Windows.Forms.Application]::Run($Form)
+    Save-State
+    # back after the last restart with every step done: finish without showing anything. Steps without a
+    # result mean setup was cut off, and then the window comes up
+    $left = @($Steps | Where-Object { -not $State.results.ContainsKey($_.Id) })
+    if ($Resumed -and -not $left) {
+        Unregister-Resume; Disable-Lock
+        Write-Log "Setup finished after the restart. $(Get-Summary)   Total time $(Get-Elapsed)"
+        Save-SetupLogs
+    } else {
+        Register-Resume
+        Enable-Shell
+        Sync-Disk
+        # resuming: no waiting and no countdown
+        if ($Resumed) { Save-DesktopList; $Run.phase = 'run' }
+        # carrying on at step 2 or 3 goes straight to that step's window
+        if (-not $left -or $left[0].Stage -eq $Debloat) { $View.stage = $Debloat; Open-Window $true; Enable-Lock; $Ui.window.Activate() | Out-Null }
+        else { Show-Stage $left[0].Stage }
+        $Timer.Start()
+        [Windows.Threading.Dispatcher]::Run()
+    }
 } finally {
     $Timer.Stop()
     Disable-Lock

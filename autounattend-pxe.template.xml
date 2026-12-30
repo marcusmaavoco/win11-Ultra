@@ -469,10 +469,10 @@ foreach( $file in $Document.unattend.Extensions.File ) {
 		</ExtractScript>
 		<File path="C:\Windows\Setup\Scripts\GetComputerName.ps1">
 # Paste into Schneegans: Computer name -&gt; set by a PowerShell script.
-# Returns a name like Ultra-7K3QXM (Windows allows at most 15 characters).
+# Returns a name like ULTRA-7K3QXM (Windows allows at most 15 characters).
 $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'   # no O/0 or I/1, which look alike
 $random = -join (1..6 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })
-"Ultra-$random"
+"ULTRA-$random"
 		</File>
 		<File path="C:\Windows\Setup\Scripts\SetComputerName.ps1">
 $ErrorActionPreference = 'Stop';
@@ -1327,6 +1327,70 @@ if ($User.Count) {
     }
 }
 
+# ---- Ultra takes over from the very first sign-in ----
+# Done here, before any account exists, so nothing that happens at sign-in can get in first or cut it off:
+# the files are copied, a sign-in task is registered, and new profiles start with a black screen instead of
+# the desktop. Ultra removes all of this again when it is done.
+# Over the network there is no media to copy from: iVentoy fills in its address here when the PC boots.
+# From a USB or ISO the placeholders stay as they are and nothing is downloaded.
+function Get-UltraFromServer {
+    $server = '$$VT_SERVER_IP$$'
+    $port = '$$VT_HTTP_PORT$$'
+    if ($server.StartsWith('$')) { return }
+    $url = "http://${server}:$port/user/ultra/Ultra.zip"
+    $work = Join-Path $env:TEMP 'ultra-download'
+    $ProgressPreference = 'SilentlyContinue'
+    foreach ($try in 1..6) {
+        try {
+            New-Item -ItemType Directory -Path $work -Force | Out-Null
+            Invoke-WebRequest -Uri $url -OutFile "$work\Ultra.zip" -UseBasicParsing -TimeoutSec 600
+            Expand-Archive -LiteralPath "$work\Ultra.zip" -DestinationPath "$work\files" -Force
+            if (Test-Path "$work\files\Ultra\Ultra.ps1") { return "$work\files\Ultra" }
+        } catch { Note "Download from $url failed: $($_.Exception.Message)" }
+        Start-Sleep -Seconds 5
+    }
+}
+function Install-Ultra {
+    $media = foreach ($d in [IO.DriveInfo]::GetDrives()) {
+        if (-not $d.IsReady -or $d.Name -eq "$env:SystemDrive\" -or $d.DriveType -eq 'Network') { continue }
+        foreach ($path in "$($d.Name)Ultra", "$($d.Name)Ultra\Ultra") {
+            if ((Test-Path "$path\Ultra.ps1") -and (Test-Path "$path\settings.json")) { $path }
+        }
+    }
+    $source = $media | Select-Object -First 1
+    if (-not $source) { $source = Get-UltraFromServer }
+    if (-not $source) { Note 'Ultra not found on the media or the server during setup; the first sign-in script will look again'; return }
+
+    $dest = "$env:SystemDrive\tmp\Ultra"
+    New-Item -ItemType Directory -Path $dest -Force | Out-Null
+    &amp; icacls.exe $dest /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    Copy-Item -Path "$source\*" -Destination $dest -Recurse -Force
+    Get-ChildItem -LiteralPath $dest -Recurse -File | ForEach-Object { $_.IsReadOnly = $false }
+
+    # default apps have to be imported now, before the first account is created
+    if (Test-Path "$dest\Steps\SetDefaultApps.ps1") {
+        $out = &amp; powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$dest\Steps\SetDefaultApps.ps1" -AtInstall
+        Note "$(if ($LASTEXITCODE) { 'FAIL ' } else { 'OK   ' }) default apps: $($out -join ' ')"
+    }
+
+    Register-ScheduledTask -TaskName 'UltraResume' -Force `
+        -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dest\Ultra.ps1`"") `
+        -Trigger (New-ScheduledTaskTrigger -AtLogOn) `
+        -Principal (New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-544' -RunLevel Highest) `
+        -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4 -ExecutionTimeLimit ([TimeSpan]::Zero)) | Out-Null
+
+    &amp; reg.exe load HKU\UltraDefault C:\Users\Default\NTUSER.DAT | Out-Null
+    if ($LASTEXITCODE -ne 0) { Note 'FAIL  could not open the default profile for the black screen'; return }
+    &amp; reg.exe add 'HKU\UltraDefault\Software\Microsoft\Windows NT\CurrentVersion\Winlogon' /v Shell /t REG_SZ /f `
+        /d "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $dest\Cover.ps1 -AsShell" | Out-Null
+    &amp; reg.exe unload HKU\UltraDefault | Out-Null
+    try { Write-VolumeCache -DriveLetter $env:SystemDrive.Substring(0, 1) } catch { }
+    Note "OK    Ultra installed from $source"
+    New-Item -ItemType Directory -Path "$dest\logs" -Force | Out-Null
+    Add-Content -LiteralPath "$dest\logs\Ultra.log" -Encoding UTF8 -Value ('{0:u} Installed during Windows setup from {1}' -f (Get-Date), $source)
+}
+if (-not $TestRoot) { try { Install-Ultra } catch { Note "FAIL  Ultra takeover: $($_.Exception.Message)" } }
+
 # have Windows run the sign-in part once for every user (Active Setup)
 if ($AtSignIn.Count -and -not $test) {
     $copy = 'C:\Windows\Setup\Scripts\UltraSettings.ps1'
@@ -1348,8 +1412,14 @@ $dest = "$env:SystemDrive\tmp\Ultra"
 New-Item -ItemType Directory -Path $dest -Force | Out-Null
 # Ultra runs as administrator from here, so only administrators may change it
 &amp; icacls.exe $dest /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
-$log = "$dest\Ultra.log"      # the one log of the whole setup
-function Note($t) { Add-Content -LiteralPath $log -Value ('{0:u} {1}' -f (Get-Date), $t) }
+New-Item -ItemType Directory -Path "$dest\logs" -Force | Out-Null
+$log = "$dest\logs\Ultra.log"      # the one log of the whole setup
+# this is the last first sign-in script: Ultra reads the marker to know they all ran
+Set-Content -LiteralPath "$dest\firstlogon-done" -Value ''
+function Note($t) { Add-Content -LiteralPath $log -Value ('{0:u} {1}' -f (Get-Date), $t) -Encoding UTF8 }
+
+# normally already downloaded and started during Windows setup (SystemSettings.ps1); this is the fallback
+if ((Test-Path "$dest\Ultra.ps1") -and (Get-ScheduledTask -TaskName 'UltraResume' -ErrorAction SilentlyContinue)) { return }
 
 # black screen while Ultra.zip is downloaded and unpacked: the cover script is small and comes first
 function Start-CoverFromServer {
@@ -1394,6 +1464,8 @@ if (-not $hit) {
 }
 Note "Using $($hit.Path)"
 Copy-Item -Path (Join-Path $hit.Path '*') -Destination $dest -Recurse -Force
+# on disk before anything else happens: a forced power-off must not leave half-written scripts
+try { Write-VolumeCache -DriveLetter $env:SystemDrive.Substring(0, 1) } catch { Note "Could not flush to disk: $($_.Exception.Message)" }
 Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dest\Ultra.ps1`""
 		</File>
 		<File path="C:\Windows\Setup\Scripts\Specialize.ps1">
