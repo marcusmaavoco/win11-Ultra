@@ -9,6 +9,7 @@ on:
     paths:
       - 'Ultra-PXE/**'
       - 'autounattend-pxe.template.xml'
+      - '.github/Get-Debloat.ps1'
       - '.github/workflows/build-pxe.yml'
   workflow_dispatch:
 
@@ -20,6 +21,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+
+      - name: See which Win11Debloat is current
+        id: debloat
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: '"tag=$(./.github/Get-Debloat.ps1 -Check)" >> $env:GITHUB_OUTPUT'
+
+      - uses: actions/cache@v5
+        with:
+          path: debloat-cache
+          key: win11debloat-${{ steps.debloat.outputs.tag }}-${{ hashFiles('.github/Get-Debloat.ps1') }}
+
+      - name: Put that Win11Debloat in
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/Get-Debloat.ps1 -Cache debloat-cache -Config Ultra-PXE/user/ultra/Ultra/Debloat/Win11Debloat-Config.json -Target Ultra-PXE/user/ultra/Ultra/Debloat/Win11Debloat
 
       - name: Put the files together
         env:

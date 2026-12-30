@@ -125,9 +125,10 @@ function Update-Window {
         $Ui.Icon.Text = [string][char]0xE73E; $Ui.Icon.FontSize = 40
         $Ui.Title.Text = 'Setup finished'
         $Ui.Item.Text = $View.status; $Ui.Detail.Text = ''
-        $list = @($View.restart); $head = 'Restart when you are ready, to finish:'
+        $list = @($View.restart); $head = 'To finish:'
         $Ui.Fill.Width = $Ui.Track.ActualWidth
-        $Ui.Banner.Text = 'This closes by itself'
+        $left = [Math]::Max(0, [int][Math]::Ceiling(($Run.closeAt - (Get-Date)).TotalSeconds))
+        $Ui.Banner.Text = "Restarting in $left s. Save your work"
         $Ui.Counter.Text = ''
     } else {
         $Ui.Title.Text = if ($Titles[$stage]) { $Titles[$stage] } else { $stage }

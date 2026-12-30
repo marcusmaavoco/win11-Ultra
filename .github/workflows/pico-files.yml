@@ -10,6 +10,7 @@ on:
     branches: [main]
     paths:
       - 'Ultra-pico/Get-Files.ps1'
+      - '.github/Get-Debloat.ps1'
       - '.github/workflows/pico-files.yml'
   workflow_dispatch:
     inputs:
@@ -26,6 +27,24 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+
+      - name: See which Win11Debloat is current
+        id: debloat
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: '"tag=$(./.github/Get-Debloat.ps1 -Check)" >> $env:GITHUB_OUTPUT'
+
+      - uses: actions/cache@v5
+        with:
+          path: debloat-cache
+          key: win11debloat-${{ steps.debloat.outputs.tag }}-${{ hashFiles('.github/Get-Debloat.ps1') }}
+
+      - name: Put that Win11Debloat in
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/Get-Debloat.ps1 -Cache debloat-cache -Config Ultra-pico/Ultra-pico/Debloat/Win11Debloat-Config.json -Target Ultra-pico/Ultra-pico/Debloat/Win11Debloat
 
       - name: See which versions are current
         id: current

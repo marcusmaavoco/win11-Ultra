@@ -89,7 +89,7 @@ function New-DynamicTweakControls {
         [int]$WinVersion
     )
 
-    $featuresJson = Import-JsonFile -filePath $script:FeaturesFilePath -expectedVersion "1.0"
+    $featuresJson = Import-JsonFile -filePath $script:FeaturesFilePath
 
     if (-not $featuresJson) {
         throw "Unable to load Features.json file. The GUI cannot continue without feature definitions."
@@ -229,7 +229,8 @@ function New-DynamicTweakControls {
             Creates and maps a localized control for an individual feature.
 
         .PARAMETER Feature
-            The feature definition to display.
+            The feature definition to display. Its PresetCategoryIds are stored in the control
+            mapping so that other category presets can also select the feature.
 
         .PARAMETER Parent
             The category panel that receives the generated control.
@@ -238,7 +239,7 @@ function New-DynamicTweakControls {
             The category identifier stored in the control mapping.
     #>
     function Add-FeatureTweakControl($feature, $parent, $categoryId) {
-        $mapping = @{ Type = 'feature'; FeatureId = $feature.FeatureId; CategoryId = $categoryId }
+        $mapping = @{ Type = 'feature'; FeatureId = $feature.FeatureId; CategoryId = $categoryId; PresetCategoryIds = @($feature.PresetCategoryIds | Where-Object { $_ }) }
         $text = Get-TweakControlText -Mapping $mapping -Features $featureMap
         $controlName = ("Feature_{0}_Combo" -f $feature.FeatureId) -replace '[^a-zA-Z0-9_]', ''
         $control = New-LabeledCombo -parent $parent -labelText $text.Label -comboName $controlName -items $text.Options
@@ -479,8 +480,10 @@ function New-DynamicTweakControls {
         on the control (SystemState / SystemIndex), without changing what the user sees.
 
     .DESCRIPTION
-        Uses the tweak-state probe Show-MainWindow started at launch the first time, and a
-        fresh probe on later calls. Call Reset-TweaksToSystemState to show the recorded state.
+        Collects the tweak-state probe that Show-MainWindow started at launch, and reuses its
+        results on later calls: restoring a registry backup cannot change what the probe
+        reports, and running it again would freeze the window. Registry values are always read
+        again. Call Reset-TweaksToSystemState to show the recorded state.
 
     .PARAMETER Window
         The window that owns the generated tweak controls.
@@ -493,7 +496,7 @@ function Update-CurrentTweakSystemState {
     if (-not $script:UiControlMappings) { return }
     if (-not $script:Features) { return }
 
-    $featuresJson = Import-JsonFile -filePath $script:FeaturesFilePath -expectedVersion "1.0"
+    $featuresJson = Import-JsonFile -filePath $script:FeaturesFilePath
     if (-not $featuresJson) { return }
 
     $groupMap = @{}
@@ -503,13 +506,12 @@ function Update-CurrentTweakSystemState {
         }
     }
 
-    # Use the probe Show-MainWindow started at launch once; later refreshes query the system again.
-    $probe = $script:PendingTweakStateProbe
-    $script:PendingTweakStateProbe = $null
-    if (-not $probe) { $probe = Start-TweakStateProbe }
-    $probeResults = Receive-TweakStateProbe -Probe $probe
+    if ($script:PendingTweakStateProbe) {
+        $script:TweakStateProbeResults = Receive-TweakStateProbe -Probe $script:PendingTweakStateProbe
+        $script:PendingTweakStateProbe = $null
+    }
 
-    Update-TweakControlSystemStates -Window $Window -GroupMap $groupMap -ProbeResults $probeResults
+    Update-TweakControlSystemStates -Window $Window -GroupMap $groupMap -ProbeResults $script:TweakStateProbeResults
 }
 
 <#
@@ -788,12 +790,38 @@ function Clear-TweakHighlights {
     }
 }
 
+<#
+    .SYNOPSIS
+        Checks whether a text contains the search text, ignoring case.
+
+    .DESCRIPTION
+        In Turkish, the lower case of 'I' is a dotless i. With Turkish regional settings, ToLower
+        therefore does not find 'Instagram' with 'instagram', and an ordinal comparison does not
+        find Turkish words with that letter. Finding the text in either way is enough.
+
+    .OUTPUTS
+        System.Boolean. Whether the text contains the search text.
+#>
+function Test-SearchMatch {
+    param([string]$Text, [string]$SearchText)
+
+    return $Text.ToLower().Contains($SearchText.ToLower()) -or
+        $Text.IndexOf($SearchText, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+
+<#
+    .SYNOPSIS
+        Checks whether any option of a dropdown contains the search text, using Test-SearchMatch.
+
+    .OUTPUTS
+        System.Boolean. $true when at least one option matches.
+#>
 function Test-ComboBoxContainsMatch {
     param ([System.Windows.Controls.ComboBox]$ComboBox, [string]$SearchText)
 
     foreach ($item in $ComboBox.Items) {
-        $itemText = if ($item -is [System.Windows.Controls.ComboBoxItem]) { $item.Content.ToString().ToLower() } else { $item.ToString().ToLower() }
-        if ($itemText.Contains($SearchText)) { return $true }
+        $itemText = if ($item -is [System.Windows.Controls.ComboBoxItem]) { $item.Content.ToString() } else { $item.ToString() }
+        if (Test-SearchMatch $itemText $SearchText) { return $true }
     }
     return $false
 }

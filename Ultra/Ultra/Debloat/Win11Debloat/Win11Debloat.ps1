@@ -25,7 +25,9 @@ param (
     [switch]$EnableWindowsSandbox,
     [switch]$EnableWindowsSubsystemForLinux,
     [switch]$DisableTelemetry,
+    [switch]$DisableDefenderSampleSubmission,
     [switch]$DisableFastStartup,
+    [switch]$DisableEdgeStartup,
     [switch]$DisableStartupDelay,
     [switch]$DisableBitlockerAutoEncryption,
     [switch]$DisableModernStandbyNetworking,
@@ -46,7 +48,9 @@ param (
     [switch]$DisableLocationServices,
     [switch]$DisableFindMyDevice,
     [switch]$DisableEdgeAds,
+    [switch]$DisableBackgroundApps,
     [switch]$DisableBraveBloat,
+    [switch]$DisableLockScreen,
     [switch]$DisableSettings365Ads,
     [switch]$DisableSettingsHome,
     [switch]$ShowHiddenFolders,
@@ -64,6 +68,7 @@ param (
     [switch]$DisableStartRecommended,
     [switch]$DisableStartAllApps, [switch]$StartAllAppsCategory, [switch]$StartAllAppsGrid, [switch]$StartAllAppsList,
     [switch]$DisableStartPhoneLink,
+    [switch]$HideStartUserInformation,
     [switch]$DisableStartWebView2,
     [switch]$DisableCopilot,
     [switch]$DisableRecall,
@@ -84,6 +89,7 @@ param (
     [switch]$RevertContextMenu,
     [switch]$DisableMouseAcceleration,
     [switch]$DisableStickyKeys,
+    [switch]$EnableNumLock, [switch]$DisableNumLock,
     [switch]$DisableWindowSnapping,
     [switch]$DisableSnapAssist,
     [switch]$DisableSnapLayouts,
@@ -101,11 +107,23 @@ param (
     [switch]$HideIncludeInLibrary,
     [switch]$HideGiveAccessTo,
     [switch]$HideShare,
+    [switch]$DisableExplorerPreloading,
     [switch]$ShowDriveLettersFirst,
     [switch]$ShowDriveLettersLast,
     [switch]$ShowNetworkDriveLettersFirst,
     [switch]$HideDriveLetters
 )
+
+# Check if current PowerShell environment is limited by security policies. This must come first, because the
+# administrator check below fails in such an environment. Console methods such as ReadKey are blocked there as well.
+if ($ExecutionContext.SessionState.LanguageMode -ne "FullLanguage") {
+    Write-Error "Win11Debloat is unable to run on your system, PowerShell execution is restricted by security policies"
+    if (-not $Silent) {
+        Write-Output "Press enter to exit..."
+        Read-Host | Out-Null
+    }
+    Exit 1
+}
 
 # Win11Debloat depends on Windows PowerShell 5.1 cmdlets (the Appx module's Get-AppxPackage /
 # Remove-AppxPackage, and Get-ComputerRestorePoint) that do not load in PowerShell 7 (pwsh), where the
@@ -126,6 +144,8 @@ $isAdmin = ([Security.Principal.WindowsPrincipal] `
 # If script is not running as administrator ask user if they want to allow it
 if (-not $isAdmin) {
     Write-Host "Win11Debloat must be run as Administrator." -ForegroundColor Red
+
+    if ($Silent) { Exit 1 }
 
     $choice = Read-Host "Restart as Administrator? (y/n)"
 
@@ -148,6 +168,11 @@ if (-not $isAdmin) {
                 }
             }
             else {
+                # The elevated process starts in another folder, so a relative path would no longer be found
+                if ($paramValue -and $paramName -in 'Config', 'LogPath', 'ReplaceStart', 'ReplaceStartAllUsers') {
+                    $paramValue = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($paramValue)
+                }
+
                 $elevatedArgs += "-$paramName"
                 $elevatedArgs += (Format-ElevatedArg $paramValue)
             }
@@ -160,21 +185,23 @@ if (-not $isAdmin) {
         }
 
         try {
-            Start-Process powershell -ArgumentList $elevatedArgs -Verb RunAs -ErrorAction Stop
+            $elevatedProcess = Start-Process powershell -ArgumentList $elevatedArgs -Verb RunAs -PassThru -ErrorAction Stop
         }
         catch {
             Write-Error "Failed to start Win11Debloat as Administrator: $_"
             Exit 1
         }
 
-        Exit 0
+        # Wait for the elevated process, so that its exit code can be passed on
+        $elevatedProcess.WaitForExit()
+        Exit $elevatedProcess.ExitCode
     }
 
     Exit 1
 }
 
 # Define script-level variables & paths
-$script:Version = "2026.12.09"
+$script:Version = "2026.12.28-r2"
 $configPath = Join-Path $PSScriptRoot 'Config'
 # Deployment environments such as SCCM task sequences may not define LOCALAPPDATA.
 if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
@@ -222,14 +249,6 @@ $script:ApplySubStepCallback = $null
 $script:AppRemovalFailures = 0
 $script:AppRemovalVerificationUnavailable = $false
 
-# Check if current PowerShell environment is limited by security policies
-if ($ExecutionContext.SessionState.LanguageMode -ne "FullLanguage") {
-    Write-Error "Win11Debloat is unable to run on your system, PowerShell execution is restricted by security policies"
-    Write-Output "Press any key to exit..."
-    $null = [System.Console]::ReadKey()
-    Exit 1
-}
-
 Clear-Host
 
 # Ensure required Windows command paths are present in PATH for this session.
@@ -263,12 +282,22 @@ Write-Host ""
 Write-Host ""
 
 # Log script output to 'Win11Debloat.log' at the specified path
-if ($LogPath -and (Test-Path $LogPath)) {
-    Start-Transcript -Path (Join-Path $LogPath 'Win11Debloat.log') -Append -IncludeInvocationHeader -Force | Out-Null
+$logFilePath = $script:DefaultLogPath
+if ($LogPath) {
+    try {
+        # Create the folder here, because Start-Transcript gives no error when it can not. New-Item fails for an
+        # existing drive or share root, and only reports a file with the same name without -Force.
+        if (-not (Test-Path -LiteralPath $LogPath -PathType Container)) {
+            New-Item -ItemType Directory -Path $LogPath -ErrorAction Stop | Out-Null
+        }
+        $logFilePath = Join-Path $LogPath 'Win11Debloat.log'
+    }
+    catch {
+        Write-Warning "Unable to use log folder '$LogPath', logging to '$script:LogsPath' instead: $($_.Exception.Message)"
+    }
 }
-else {
-    Start-Transcript -Path $script:DefaultLogPath -Append -IncludeInvocationHeader -Force | Out-Null
-}
+Start-Transcript -LiteralPath $logFilePath -Append -IncludeInvocationHeader -Force | Out-Null
+Write-Host "Win11Debloat version $script:Version"
 
 # When Group Policy overrides Run.bat's Process-scope Bypass, marked PowerShell source files
 # can prompt as they are dot-sourced. Outside -WhatIf, remove Mark-of-the-Web only from marked
@@ -310,12 +339,46 @@ try {
 }
 catch { }
 
+# Many file reads treat [ and ] as wildcards
+$startupError = $null
+if ($PSScriptRoot -match '[\[\]]') {
+    $startupError = "Win11Debloat is unable to run from a folder with [ or ] in its path. Please move it to another folder and try again. Current folder: $PSScriptRoot"
+}
 # Check if script has all required files
-if (-not ((Test-Path $script:DefaultSettingsFilePath) -and (Test-Path $script:AppsListFilePath) -and (Test-Path $script:RegfilesPath) -and (Test-Path $script:AssetsPath) -and (Test-Path $script:AppSelectionSchema) -and (Test-Path $script:ApplyChangesWindowSchema) -and (Test-Path $script:SharedStylesSchema) -and (Test-Path $script:BubbleHintSchema) -and (Test-Path $script:RestoreBackupWindowSchema) -and (Test-Path $script:FeaturesFilePath) -and (Test-Path $script:DefaultLanguagePath))) {
-    Write-Error "Win11Debloat is unable to find required files, please ensure all script files are present"
-    Write-Output "Press any key to exit..."
-    $null = [System.Console]::ReadKey()
+elseif (-not ((Test-Path $script:DefaultSettingsFilePath) -and (Test-Path $script:AppsListFilePath) -and (Test-Path $script:RegfilesPath) -and (Test-Path $script:AssetsPath) -and (Test-Path $script:AppSelectionSchema) -and (Test-Path $script:ApplyChangesWindowSchema) -and (Test-Path $script:SharedStylesSchema) -and (Test-Path $script:BubbleHintSchema) -and (Test-Path $script:RestoreBackupWindowSchema) -and (Test-Path $script:FeaturesFilePath) -and (Test-Path $script:DefaultLanguagePath))) {
+    $startupError = "Win11Debloat is unable to find required files, please ensure all script files are present"
+}
+
+if ($startupError) {
+    Write-Error $startupError
+    if (-not $Silent) {
+        Write-Output "Press any key to exit..."
+        $null = [System.Console]::ReadKey()
+    }
     Exit 1
+}
+
+# Stop before making any changes if a catalog does not have the format that these scripts expect
+foreach ($catalog in @(
+    @{ Path = $script:FeaturesFilePath; Version = '2.0' }
+    @{ Path = $script:AppsListFilePath; Version = '2.0' }
+)) {
+    try {
+        $foundVersion = (Get-Content -Path $catalog.Path -Raw -Encoding UTF8 | ConvertFrom-Json).Version
+    }
+    catch {
+        $foundVersion = $null
+    }
+
+    # Require text, because PowerShell also treats values such as true and [] as a match
+    if ($foundVersion -isnot [string] -or $foundVersion -ne $catalog.Version) {
+        Write-Error "$(Split-Path $catalog.Path -Leaf) is not compatible with this version of Win11Debloat (expected version $($catalog.Version), found '$foundVersion'). Please download Win11Debloat again, or update your customized file to the new format."
+        if (-not $Silent) {
+            Write-Output "Press any key to exit..."
+            $null = [System.Console]::ReadKey()
+        }
+        Exit 1
+    }
 }
 
 # Load feature info from file
@@ -332,8 +395,10 @@ try {
 }
 catch {
     Write-Error "Failed to load feature info from Features.json file"
-    Write-Output "Press any key to exit..."
-    $null = [System.Console]::ReadKey()
+    if (-not $Silent) {
+        Write-Output "Press any key to exit..."
+        $null = [System.Console]::ReadKey()
+    }
     Exit 1
 }
 
@@ -351,12 +416,9 @@ catch {
     $script:WingetInstalled = $false
 }
 
-# Show WinGet warning that requires user confirmation, Suppress confirmation if Silent parameter was passed
-if (-not $script:WingetInstalled -and -not $Silent) {
+# Only warn here, the console can be minimized when the GUI is about to open. The CLI asks for confirmation below.
+if (-not $script:WingetInstalled) {
     Write-Warning "WinGet is not installed or outdated, this may prevent Win11Debloat from removing certain apps"
-    Write-Output ""
-    Write-Output "Press any key to continue anyway..."
-    $null = [System.Console]::ReadKey()
 }
 
 
@@ -368,13 +430,19 @@ if (-not $script:WingetInstalled -and -not $Silent) {
 ##################################################################################################################
 
 # App removal functions
+. "$PSScriptRoot/Scripts/AppRemoval/Test-ChromiumUninstallSuccess.ps1"
 . "$PSScriptRoot/Scripts/AppRemoval/Invoke-ForceRemoveEdge.ps1"
+. "$PSScriptRoot/Scripts/AppRemoval/Get-PrimaryAppId.ps1"
 . "$PSScriptRoot/Scripts/AppRemoval/Remove-SelectedApps.ps1"
+. "$PSScriptRoot/Scripts/AppRemoval/Remove-OneDrive.ps1"
+. "$PSScriptRoot/Scripts/AppRemoval/Remove-Edge.ps1"
+. "$PSScriptRoot/Scripts/AppRemoval/Remove-Copilot.ps1"
 . "$PSScriptRoot/Scripts/AppRemoval/Get-WingetInstalledApps.ps1"
 . "$PSScriptRoot/Scripts/AppRemoval/Test-AppInWingetList.ps1"
 
 # CLI functions
 . "$PSScriptRoot/Scripts/CLI/Wait-ForKeyPress.ps1"
+. "$PSScriptRoot/Scripts/CLI/Show-ConsoleWindow.ps1"
 . "$PSScriptRoot/Scripts/CLI/Show-CliLastUsedSettings.ps1"
 . "$PSScriptRoot/Scripts/CLI/Show-CliDefaultModeAppRemovalOptions.ps1"
 . "$PSScriptRoot/Scripts/CLI/Show-CliDefaultModeOptions.ps1"
@@ -384,7 +452,9 @@ if (-not $script:WingetInstalled -and -not $Silent) {
 . "$PSScriptRoot/Scripts/CLI/Write-CliHeader.ps1"
 
 # Features functions
+. "$PSScriptRoot/Scripts/Features/NumLock.ps1"
 . "$PSScriptRoot/Scripts/Features/Get-CurrentTweakState.ps1"
+. "$PSScriptRoot/Scripts/Features/Feature-Actions.ps1"
 . "$PSScriptRoot/Scripts/Features/Invoke-Changes.ps1"
 . "$PSScriptRoot/Scripts/Features/Invoke-SystemRestorePoint.ps1"
 . "$PSScriptRoot/Scripts/Features/Backup-RegistryFeatureSelection.ps1"
@@ -437,6 +507,7 @@ if (-not $script:WingetInstalled -and -not $Silent) {
 
 # Helper functions
 . "$PSScriptRoot/Scripts/Helpers/Add-Parameter.ps1"
+. "$PSScriptRoot/Scripts/Helpers/Remove-FalseSwitchParameters.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Resolve-UserProfilePath.ps1"
 . "$PSScriptRoot/Scripts/Helpers/User-HiveHelpers.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Test-UserProfileExists.ps1"
@@ -444,14 +515,17 @@ if (-not $script:WingetInstalled -and -not $Silent) {
 . "$PSScriptRoot/Scripts/Helpers/Generate-AppsList.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Get-FriendlyRegistryBackupTarget.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Get-FriendlyTargetUserName.ps1"
+. "$PSScriptRoot/Scripts/Helpers/Get-TweakAppRemovalSummary.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Get-RebootFeatureLabels.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Windows-BuildHelpers.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Import-ConfigToParams.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Test-ConfigConsistency.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Get-TargetUserForAppRemoval.ps1"
+. "$PSScriptRoot/Scripts/Helpers/Get-TargetProfileName.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Get-RegFileOperations.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Test-TargetUserName.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Get-UserDirectory.ps1"
+. "$PSScriptRoot/Scripts/Helpers/Test-ProfilePathRedirected.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Get-UserName.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Registry-PathHelpers.ps1"
 . "$PSScriptRoot/Scripts/Helpers/Apply-RegistryRegFile.ps1"
@@ -482,6 +556,10 @@ $script:UiPreferences = Get-UiPreferences
 $script:Lang = Import-LanguageFile -LanguageCode 'en-US'
 
 $script:Params = $PSBoundParameters
+
+# A switch passed as -Switch:$false is still bound, but means "not requested", the same as when the script relaunches itself as administrator
+Remove-FalseSwitchParameters $script:Params
+
 $script:UndoParams = @{}
 
 # DisableClickToDo is deprecated, Click to Do is now disabled as part of DisableRecall
@@ -490,53 +568,92 @@ if ($script:Params.ContainsKey('DisableClickToDo')) {
     $null = $script:Params.Remove('DisableClickToDo')
 }
 
-# Add default Apps parameter when RemoveApps is requested and Apps was not explicitly provided
-if ((-not $script:Params.ContainsKey("Apps")) -and $script:Params.ContainsKey("RemoveApps")) {
-    $script:Params.Add('Apps', 'Default')
-}
-
-$controlParamsCount = 0
-
-# Count how many control parameters are set, to determine if any changes were selected by the user during runtime
-foreach ($Param in $script:ControlParams) {
-    if ($script:Params.ContainsKey($Param)) {
-        $controlParamsCount++
-    }
-}
-
 # Hide progress bars for app removal, as they block Win11Debloat's output
 if (-not ($script:Params.ContainsKey("Verbose"))) {
     $ProgressPreference = 'SilentlyContinue'
 }
 else {
     Write-Host "Verbose mode is enabled"
-    Write-Output ""
-    Write-Output "Press any key to continue..."
-    $null = [System.Console]::ReadKey()
+    if (-not $Silent) {
+        Write-Output ""
+        Write-Output "Press any key to continue..."
+        $null = [System.Console]::ReadKey()
+    }
 
     $ProgressPreference = 'Continue'
 }
 
-if ($script:Params.ContainsKey("Sysprep")) {
-    Get-UserDirectory -userName "Default" | Out-Null
-
-    # Exit script if run in Sysprep mode on Windows 10
-    if ($WinVersion -lt 22000) {
-        Write-Error "Win11Debloat Sysprep mode is not supported on Windows 10"
+# Import the config before the checks below, as it can also set the target user and the app-removal scope
+if ($Config) {
+    try {
+        if ($RunDefaults -or $RunDefaultsLite -or $RunSavedSettings) {
+            throw "The -Config parameter can not be used together with -RunDefaults, -RunDefaultsLite or -RunSavedSettings, no changes were made. Remove -Config or the other parameter."
+        }
+        Import-ConfigToParams -ConfigPath $Config -CurrentBuild $WinVersion -ExpectedVersion '1.0' -WarningVariable configWarnings
+    }
+    catch {
+        Write-Error "$_"
         Wait-ForKeyPress -ExitCode 1
     }
 }
 
-# Ensure that target user exists, if User or AppRemovalTarget parameter was provided
-if ($script:Params.ContainsKey("User")) {
-    Get-UserDirectory -userName $script:Params.Item("User") | Out-Null
+# Add default Apps parameter when RemoveApps is requested without apps. This comes after the config import, which treats Apps as an explicit choice.
+if ((-not $script:Params.ContainsKey("Apps")) -and $script:Params.ContainsKey("RemoveApps")) {
+    $script:Params.Add('Apps', 'Default')
 }
-if ($script:Params.ContainsKey("AppRemovalTarget")) {
-    $appRemovalTargetValue = $script:Params.Item("AppRemovalTarget")
-    # 'AllUsers' / 'CurrentUser' are sentinel scope values, not real usernames - don't resolve them as a profile
-    if ($appRemovalTargetValue -notin @('AllUsers', 'CurrentUser')) {
-        Get-UserDirectory -userName $appRemovalTargetValue | Out-Null
+
+# Part of the changes would be applied to the user and part of them to the Default profile
+if ($script:Params.ContainsKey("User") -and $script:Params.ContainsKey("Sysprep")) {
+    Write-Error "The -User and -Sysprep parameters can not be used together, no changes were made"
+    Wait-ForKeyPress -ExitCode 1
+}
+
+# Sysprep is for new users, who still get the apps when they are only removed for an existing user
+if ($script:Params.ContainsKey("Sysprep") -and $script:Params.ContainsKey("AppRemovalTarget") -and $script:Params["AppRemovalTarget"] -ne "AllUsers") {
+    Write-Error "Apps can only be removed for all users in Sysprep mode, but the app removal target is '$($script:Params["AppRemovalTarget"])', no changes were made. Set -AppRemovalTarget to AllUsers"
+    Wait-ForKeyPress -ExitCode 1
+}
+
+# The current user is the account that runs the script, not the targeted user, which can also come from the config
+if ($script:Params.ContainsKey("User") -and $script:Params["AppRemovalTarget"] -eq "CurrentUser") {
+    Write-Error "The changes target user '$($script:Params["User"])', but the app removal target is 'CurrentUser', no changes were made. Set -AppRemovalTarget to AllUsers or to the targeted user"
+    Wait-ForKeyPress -ExitCode 1
+}
+
+# Exit script if run in Sysprep mode on Windows 10
+if ($script:Params.ContainsKey("Sysprep") -and $WinVersion -lt 22000) {
+    Write-Error "Win11Debloat Sysprep mode is not supported on Windows 10"
+    Wait-ForKeyPress -ExitCode 1
+}
+
+# Other code uses * as a user name for all users
+foreach ($userParameter in 'User', 'AppRemovalTarget') {
+    if ($script:Params[$userParameter] -match '[*?]') {
+        Write-Error "The user name '$($script:Params[$userParameter])' for -$userParameter can not contain * or ?, no changes were made"
+        Wait-ForKeyPress -ExitCode 1
     }
+}
+
+# Ensure that the target profiles exist, if Sysprep, User or AppRemovalTarget parameter was provided
+try {
+    if ($script:Params.ContainsKey("Sysprep")) {
+        Get-UserDirectory -userName "Default" | Out-Null
+    }
+    if ($script:Params.ContainsKey("User")) {
+        Get-UserDirectory -userName $script:Params.Item("User") | Out-Null
+    }
+    if ($script:Params.ContainsKey("AppRemovalTarget")) {
+        $appRemovalTargetValue = $script:Params.Item("AppRemovalTarget")
+        # 'AllUsers' / 'CurrentUser' are sentinel scope values, not real usernames - don't resolve them as a profile
+        if ($appRemovalTargetValue -notin @('AllUsers', 'CurrentUser')) {
+            Get-UserDirectory -userName $appRemovalTargetValue | Out-Null
+            Get-TargetUserForAppRemoval | Out-Null
+        }
+    }
+}
+catch {
+    Write-Error "$_"
+    Wait-ForKeyPress -ExitCode 1
 }
 
 # Remove LastUsedSettings.json file if it exists and is empty
@@ -544,11 +661,25 @@ if ((Test-Path $script:SavedSettingsFilePath) -and ([String]::IsNullOrWhiteSpace
     Remove-Item -Path $script:SavedSettingsFilePath -Force
 }
 
-# Default to CLI mode for deployment-targeted parameters.
-$launchInCLI = $CLI -or $script:Params.ContainsKey("User") -or $script:Params.ContainsKey("Sysprep") -or $script:Params.ContainsKey("AppRemovalTarget")
+# Default to CLI mode for deployment-targeted parameters. The GUI must not open for an unattended run that only passes a deprecated switch.
+$launchInCLI = $CLI -or $script:Params.ContainsKey("User") -or $script:Params.ContainsKey("Sysprep") -or $script:Params.ContainsKey("AppRemovalTarget") -or ($Silent -and $DisableClickToDo)
+
+# Without a preset, a config or any other parameter than the control parameters, the user still has to select the changes
+$usePreset = $RunDefaults -or $RunDefaultsLite -or $RunSavedSettings -or $Config
+$selectChanges = -not $usePreset -and -not ($script:Params.Keys | Where-Object { $script:ControlParams -notcontains $_ })
+
+# The GUI does not need this confirmation, and its console can be minimized
+if (-not $script:WingetInstalled -and -not $Silent -and ($launchInCLI -or -not $selectChanges)) {
+    Write-Host ""
+    Write-Host "Press any key to continue without WinGet..."
+    $null = [System.Console]::ReadKey()
+}
+
+# Only the menu sets a mode, so do not use a variable with this name from the session that started the script
+$Mode = $null
 
 # Change script execution based on provided parameters or user input
-if ((-not $script:Params.Count) -or $RunDefaults -or $RunDefaultsLite -or $RunSavedSettings -or $Config -or ($controlParamsCount -eq $script:Params.Count)) {
+if ($usePreset -or $selectChanges) {
     if ($RunDefaults -or $RunDefaultsLite) {
         Show-CliDefaultModeOptions
     }
@@ -562,23 +693,18 @@ if ((-not $script:Params.Count) -or $RunDefaults -or $RunDefaultsLite -or $RunSa
         Show-CliLastUsedSettings
     }
     elseif ($Config) {
-        try {
-            Import-ConfigToParams -ConfigPath $Config -CurrentBuild $WinVersion -ExpectedVersion '1.0'
-        }
-        catch {
-            Write-Error "$_"
-            Wait-ForKeyPress -ExitCode 1
-        }
-
         if (-not $Silent) {
             Write-CliHeader 'Custom Mode'
+            # The header clears the screen, so repeat the warnings from the import
+            $configWarnings | ForEach-Object { Write-Warning $_ }
             Write-PendingChanges
             Write-CliHeader 'Custom Mode'
         }
     }
     else {
         if ($launchInCLI) {
-            $Mode = Show-CliMenuOptions
+            # A silent run can not select anything, so it ends below because there is nothing to apply
+            $Mode = if (-not $Silent) { Show-CliMenuOptions }
         }
         else {
             try {
@@ -597,11 +723,12 @@ if ((-not $script:Params.Count) -or $RunDefaults -or $RunDefaultsLite -or $RunSa
                 $script:Lang = Import-LanguageFile -LanguageCode 'en-US'
                 Write-Warning "The graphical interface could not start: $($_.Exception.Message)"
                 Write-Verbose "GUI Failure details: $($_.Exception.ToString())"
-                if (-not $Silent) {
-                    Write-Host ""
-                    Write-Host "Press any key to continue in CLI mode..."
-                    $null = [System.Console]::ReadKey()
-                }
+                if ($Silent) { Wait-ForKeyPress -ExitCode 1 }
+
+                Show-ConsoleWindow
+                Write-Host ""
+                Write-Host "Press any key to continue in CLI mode..."
+                $null = [System.Console]::ReadKey()
 
                 $Mode = Show-CliMenuOptions
             }
@@ -630,24 +757,35 @@ else {
     Write-CliHeader 'Configuration'
 }
 
-# If the number of keys in ControlParams equals the number of keys in Params then no modifications/changes were selected
-#  or added by the user, and the script can exit without making any changes.
-if (($controlParamsCount -eq $script:Params.Keys.Count) -or ($script:Params.Keys.Count -eq 1 -and ($script:Params.Keys -contains 'CreateRestorePoint' -or $script:Params.Keys -contains 'Apps'))) {
-    Write-Output "The script completed without making any changes."
-    Wait-ForKeyPress
+if ($script:Params.ContainsKey('Apps') -and -not $script:Params.ContainsKey('RemoveApps')) {
+    Write-Warning "-Apps is ignored, because it only has an effect together with -RemoveApps."
 }
 
 # Execute all selected/provided parameters using the consolidated function
 # (This also handles restore point creation if requested)
-Invoke-AllChanges
-
-if ($script:CancelRequested) {
-    Write-Warning "Script execution was cancelled by the user. Any remaining changes were not applied."
-    Wait-ForKeyPress
+try {
+    Invoke-AllChanges
+}
+catch {
+    Write-Error "$_"
+    Wait-ForKeyPress -ExitCode 1
 }
 
-# Restart Explorer process unless running in Sysprep or User context
-if (-not ($script:Params.ContainsKey("Sysprep") -or $script:Params.ContainsKey("User"))) {
+# Exit codes: 0 = completed, 1 = could not run or nothing to apply, 2 = one or more changes failed, 3 = cancelled by the user
+if ($script:CancelRequested) {
+    Write-Warning "Script execution was cancelled by the user. Any remaining changes were not applied."
+    Wait-ForKeyPress -ExitCode 3
+}
+
+# Invoke-AllChanges has removed the parameters that it had nothing to apply for, such as features that this Windows version does not support
+$changes = @($script:Params.Keys | Where-Object { $_ -ne 'Apps' -and $script:ControlParams -notcontains $_ })
+if ($changes.Count -eq 0) {
+    Write-Output "The script completed without making any changes."
+    Wait-ForKeyPress -ExitCode 1
+}
+
+# Restart Explorer process unless running in Sysprep or User context, or if only a restore point was created
+if (-not ($script:Params.ContainsKey("Sysprep") -or $script:Params.ContainsKey("User")) -and ($changes -ne 'CreateRestorePoint')) {
     Invoke-RestartExplorer
 }
 
@@ -655,5 +793,10 @@ Write-Output ""
 Write-Output ""
 Write-Output ""
 Write-Output "Script completed! Please check above for any errors."
+
+# Removals that could not be verified are not counted as failures
+if ($script:FeatureFailures -gt 0 -or $script:AppRemovalFailures -gt 0) {
+    Wait-ForKeyPress -ExitCode 2
+}
 
 Wait-ForKeyPress

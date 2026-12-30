@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 <#
   Ultra: restore point -> debloat -> apps -> settings, with a progress window.
-  Carries on after a restart or power cut; it never restarts the PC itself. -DryRun shows the window and changes nothing on the PC.
+  Carries on after a restart or power cut; it restarts the PC once, at the very end, when something needs it to take effect.
+  -DryRun shows the window and changes nothing on the PC.
 #>
 param(
     [switch]$DryRun,
@@ -401,7 +402,7 @@ function Save-SetupLogs {
     if ($DryRun) { return }
     Copy-Item -Path 'C:\Windows\Setup\Scripts\*.log', "$env:TEMP\UserOnce.log" -Destination $LogDir -Force -ErrorAction SilentlyContinue
 }
-# success or failure, the window closes at once; the log has the details
+# what only takes effect after a restart
 function Get-RestartList {
     if ($State.results['features'].result -in 'Done', 'Partly') { 'Windows Sandbox and Linux (WSL)' }
     if ((Get-NewShell) -or ($DryRun -and $State.results.ContainsKey('filemanager'))) { 'RustyFiles in place of Explorer' }
@@ -416,14 +417,19 @@ function Complete-Run([string]$Message, [switch]$Success) {
     $summary = Get-Summary
     Write-Log "$Message $summary   Total time $(Get-Elapsed)"
     $restart = @(if ($Success) { Get-RestartList })
-    if ($restart) { Write-Log "Restart the PC to finish: $($restart -join ', ')" }
+    if ($restart) { Write-Log "Restarting to finish: $($restart -join ', ')" }
     Save-SetupLogs
-    # nothing to restart for, or it went wrong: close at once. Otherwise say so for a few seconds first
+    # The resume task and automatic sign-in are already off, so this happens once: the next sign-in is by hand
+    if ($restart -and -not $DryRun) {
+        Sync-Disk
+        & shutdown.exe /r /t 10 /c 'Setup is finished. Restarting to apply the last changes.' | Out-Null
+    }
+    # nothing to restart for, or it went wrong: close at once. Otherwise say so while the restart counts down
     if (-not $restart -or -not $Ui.window) { Close-Ui; return }
     $View.finished = $true; $View.restart = $restart; $View.status = $summary
+    $Run.closeAt = (Get-Date).AddSeconds(10)
     Update-Window
     if ($DryRun -and $Snapshot) { Save-Picture "$Snapshot.done.png" }
-    $Run.closeAt = (Get-Date).AddSeconds(10)
 }
 # lines that only repeat a counter are shown in the window but not logged
 $Ticking = 'MB/s\s*$|\.\.\. \d+ s\s*$'
@@ -555,7 +561,11 @@ function Invoke-Tick {
         }
     }
     switch ($Run.phase) {
-        'finished' { if ($Run.closeAt -and (Get-Date) -ge $Run.closeAt) { $Timer.Stop(); Close-Ui }; return }
+        'finished' {
+            if (-not $Run.closeAt) { return }
+            if ((Get-Date) -ge $Run.closeAt) { $Timer.Stop(); Close-Ui } else { Update-Window }
+            return
+        }
         'wait' {
             # no waiting for the sign-in scripts: only the countdown (cleanup and restart wait for them)
             if (-not $Run.startAt) { $Run.startAt = (Get-Date).AddSeconds(5) }
