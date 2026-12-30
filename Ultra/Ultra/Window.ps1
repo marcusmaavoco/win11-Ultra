@@ -114,10 +114,10 @@ function Update-Window {
     if (-not $Ui.window) { return }
     $stages = @($Steps | ForEach-Object Stage | Select-Object -Unique)
     $stage = if ($View.stage) { $View.stage } else { $stages[0] }
-    $mine = @($Steps | Where-Object Stage -eq $stage | ForEach-Object { $Rows[$_.Id] })
-    $done = @($mine | Where-Object { $_.result -notin 'Waiting', 'Running' }).Count
-    $running = $mine | Where-Object { $_.result -eq 'Running' } | Select-Object -First 1
     $all = @($Steps | ForEach-Object { $Rows[$_.Id] })
+    # counted over every task, not per stage: the last stages can pass too quickly to be seen
+    $done = @($all | Where-Object { $_.result -notin 'Waiting', 'Running' }).Count
+    $running = $all | Where-Object { $_.result -eq 'Running' } | Select-Object -First 1
     $Ui.Elapsed.Text = Get-Elapsed
 
     if ($View.finished) {
@@ -138,9 +138,9 @@ function Update-Window {
             ForEach-Object { "$($_.name): $($_.detail)" })
         $head = 'Needs a look (details in the log)'
         $width = if ($Ui.Track.ActualWidth) { $Ui.Track.ActualWidth } else { 466 }
-        $Ui.Fill.Width = $width * $done / [Math]::Max($mine.Count, 1)
+        $Ui.Fill.Width = $width * $done / [Math]::Max($all.Count, 1)
         $Ui.Banner.Text = $View.title
-        $Ui.Counter.Text = 'Step {0} of {1}  -  {2} of {3}' -f (1 + [array]::IndexOf($stages, $stage)), $stages.Count, $done, $mine.Count
+        $Ui.Counter.Text = 'Step {0} of {1}' -f [Math]::Min($done + 1, $all.Count), $all.Count
     }
     if ($list.Count) {
         $Ui.NoticeTitle.Text = $head
