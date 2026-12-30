@@ -1,0 +1,300 @@
+name: Release
+
+# Builds all three editions from the same commit and publishes them as one release, v1, v2, ...
+#   Ultra.iso        add-on ISO: attach next to the Windows ISO, or copy onto the USB stick
+#   Ultra-PXE.zip    unzip into the iVentoy folder, so that it lands in its "user" folder
+#   Ultra-pico.iso   the fast version, apps included
+# Ultra's and Ultra-PXE's large installers are not in the repository: add them yourself.
+# The account password is qwerty unless the repository secret ULTRA_PASSWORD is set.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Ultra/**'
+      - 'Ultra-PXE/**'
+      - 'Ultra-pico/**'
+      - 'autounattend*.template.xml'
+      - '.github/Get-Debloat.ps1'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iso:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: See which Win11Debloat is current
+        id: debloat
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: '"tag=$(./.github/Get-Debloat.ps1 -Check)" >> $env:GITHUB_OUTPUT'
+
+      - uses: actions/cache@v5
+        with:
+          path: debloat-cache
+          key: win11debloat-${{ steps.debloat.outputs.tag }}-${{ hashFiles('.github/Get-Debloat.ps1') }}
+
+      - name: Put that Win11Debloat in
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/Get-Debloat.ps1 -Cache debloat-cache -Config Ultra/Ultra/Debloat/Win11Debloat-Config.json -Target Ultra/Ultra/Debloat/Win11Debloat
+
+      - name: Install the ISO tool
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq genisoimage
+
+      - name: Put the files together
+        env:
+          ULTRA_PASSWORD: ${{ secrets.ULTRA_PASSWORD }}
+        run: |
+          mkdir iso
+          cp -r Ultra/Ultra iso/Ultra
+          mkdir -p iso/Ultra/Apps/Installers
+          python3 - <<'PY'
+          import json, os, re
+          from xml.sax.saxutils import escape
+          xml = open('autounattend.template.xml', encoding='utf-8', newline='').read()
+          password = os.environ.get('ULTRA_PASSWORD', '')
+          if password:
+              xml = re.sub(r'(<Password>\s*<Value>)qwerty(</Value>)',
+                           lambda m: m[1] + escape(password) + m[2], xml)
+              # Ultra uses it to keep signing in across restarts
+              path = 'iso/Ultra/settings.json'
+              settings = json.load(open(path, encoding='utf-8-sig'))
+              settings['password'] = password
+              json.dump(settings, open(path, 'w', encoding='utf-8'), indent=2)
+          open('iso/autounattend.xml', 'w', encoding='utf-8', newline='').write(xml)
+          PY
+
+      - name: Make the ISO
+        run: genisoimage -quiet -udf -J -joliet-long -r -V ULTRA -o Ultra.iso iso
+
+      - name: Check what is in the ISO
+        run: |
+          isoinfo -J -i Ultra.iso -f > list.txt
+          echo "files: $(wc -l < list.txt)"
+          for f in /autounattend.xml /Ultra/Ultra.ps1 /Ultra/settings.json /Ultra/Apps/apps.json \
+                   /Ultra/Cover.ps1 /Ultra/Steps/InstallApp.ps1 /Ultra/Steps/AutoLogon.ps1 /Ultra/Steps/Cleanup.ps1 \
+                   /Ultra/Debloat/Win11Debloat-Config.json /Ultra/Debloat/Win11Debloat/Win11Debloat.ps1; do
+            grep -qxF "$f" list.txt || { echo "missing: $f"; exit 1; }
+            echo "ok: $f"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ultra
+          path: Ultra.iso
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  pxe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: See which Win11Debloat is current
+        id: debloat
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: '"tag=$(./.github/Get-Debloat.ps1 -Check)" >> $env:GITHUB_OUTPUT'
+
+      - uses: actions/cache@v5
+        with:
+          path: debloat-cache
+          key: win11debloat-${{ steps.debloat.outputs.tag }}-${{ hashFiles('.github/Get-Debloat.ps1') }}
+
+      - name: Put that Win11Debloat in
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/Get-Debloat.ps1 -Cache debloat-cache -Config Ultra-PXE/user/ultra/Ultra/Debloat/Win11Debloat-Config.json -Target Ultra-PXE/user/ultra/Ultra/Debloat/Win11Debloat
+
+      - name: Put the files together
+        env:
+          ULTRA_PASSWORD: ${{ secrets.ULTRA_PASSWORD }}
+        run: |
+          mkdir -p out/user/scripts out/user/ultra
+          cp -r Ultra-PXE/user/ultra/Ultra out/user/ultra/Ultra
+          cp -r Ultra-PXE/user/inject out/user/inject   # VirtIO drivers, for iVentoy's injection file
+          python3 - <<'PY'
+          import json, os, re
+          from xml.sax.saxutils import escape
+          xml = open('autounattend-pxe.template.xml', encoding='utf-8', newline='').read()
+          password = os.environ.get('ULTRA_PASSWORD', '')
+          if password:
+              xml = re.sub(r'(<Password>\s*<Value>)qwerty(</Value>)',
+                           lambda m: m[1] + escape(password) + m[2], xml)
+              path = 'out/user/ultra/Ultra/settings.json'
+              settings = json.load(open(path, encoding='utf-8-sig'))
+              settings['password'] = password
+              json.dump(settings, open(path, 'w', encoding='utf-8'), indent=2)
+          open('out/user/scripts/autounattend.xml', 'w', encoding='utf-8', newline='').write(xml)
+          PY
+          (cd out/user/ultra && zip -qr Ultra.zip Ultra)
+
+      - name: Zip it
+        run: (cd out && zip -qr ../Ultra-PXE.zip user)
+
+      - name: Check what is in the zip
+        run: |
+          unzip -Z1 Ultra-PXE.zip > list.txt
+          echo "files: $(wc -l < list.txt)"
+          for f in user/scripts/autounattend.xml user/inject/virtio.7z user/ultra/Ultra.zip user/ultra/Ultra/Cover.ps1 \
+                   user/ultra/Ultra/Ultra.ps1 user/ultra/Ultra/Window.ps1 user/ultra/Ultra/settings.json user/ultra/Ultra/Apps/apps.json \
+                   user/ultra/Ultra/Steps/AutoLogon.ps1 user/ultra/Ultra/Steps/Cleanup.ps1 \
+                   user/ultra/Ultra/Steps/OpenSsh.ps1 user/ultra/Ultra/Steps/Prefetch.ps1 \
+                   user/ultra/Ultra/Debloat/Win11Debloat-Config.json; do
+            grep -qxF "$f" list.txt || { echo "missing: $f"; exit 1; }
+            echo "ok: $f"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ultra-pxe
+          path: Ultra-PXE.zip
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  # Chrome, MobaXterm and OpenSSH are unpacked on Windows (signature checks); same cache as pico-files.yml
+  pico-apps:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: See which versions are current
+        id: current
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $now = .\Ultra-pico\Get-Files.ps1 -Check
+          "key=pico-files-${{ hashFiles('Ultra-pico/Get-Files.ps1') }}-$now" | Out-File $env:GITHUB_OUTPUT -Append -Encoding ascii
+
+      - uses: actions/cache@v5
+        id: cache
+        with:
+          path: pico-files
+          key: ${{ steps.current.outputs.key }}
+
+      - name: Download and unpack
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .\Ultra-pico\Get-Files.ps1 -Out "$PWD\pico-files"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pico-apps
+          path: pico-files
+          retention-days: 1
+          if-no-files-found: error
+
+  pico:
+    needs: pico-apps
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: See which Win11Debloat is current
+        id: debloat
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: '"tag=$(./.github/Get-Debloat.ps1 -Check)" >> $env:GITHUB_OUTPUT'
+
+      - uses: actions/cache@v5
+        with:
+          path: debloat-cache
+          key: win11debloat-${{ steps.debloat.outputs.tag }}-${{ hashFiles('.github/Get-Debloat.ps1') }}
+
+      - name: Put that Win11Debloat in
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/Get-Debloat.ps1 -Cache debloat-cache -Config Ultra-pico/Ultra-pico/Debloat/Win11Debloat-Config.json -Target Ultra-pico/Ultra-pico/Debloat/Win11Debloat
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: pico-apps
+          path: pico-apps
+
+      - name: Install the ISO tool
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq genisoimage
+
+      - name: Put the files together
+        env:
+          ULTRA_PASSWORD: ${{ secrets.ULTRA_PASSWORD }}
+        run: |
+          mkdir iso
+          cp -r Ultra-pico/Ultra-pico iso/Ultra-pico
+          mkdir -p iso/Ultra-pico/Files
+          cp -r pico-apps/. iso/Ultra-pico/Files/
+          python3 - <<'PY'
+          import os, re
+          from xml.sax.saxutils import escape
+          xml = open('autounattend-pico.template.xml', encoding='utf-8', newline='').read()
+          password = os.environ.get('ULTRA_PASSWORD', '')
+          if password:
+              xml = re.sub(r'(<Password>\s*<Value>)qwerty(</Value>)',
+                           lambda m: m[1] + escape(password) + m[2], xml)
+          open('iso/autounattend.xml', 'w', encoding='utf-8', newline='').write(xml)
+          PY
+
+      - name: Make the ISO
+        run: genisoimage -quiet -udf -J -joliet-long -r -V ULTRA -o Ultra-pico.iso iso
+
+      - name: Check what is in the ISO
+        run: |
+          isoinfo -J -i Ultra-pico.iso -f > list.txt
+          echo "files: $(wc -l < list.txt)"
+          for f in /autounattend.xml /Ultra-pico/Pico.ps1 /Ultra-pico/Window.ps1 /Ultra-pico/Lock.ps1 /Ultra-pico/Cover.ps1 \
+                   /Ultra-pico/Steps/CopyApps.ps1 /Ultra-pico/Steps/Cleanup.ps1 /Ultra-pico/Files/Chrome/chrome.exe \
+                   /Ultra-pico/Files/ChromeUpdater/updater.exe /Ultra-pico/Files/OpenSSH/sshd.exe \
+                   /Ultra-pico/Debloat/Win11Debloat-Config.json /Ultra-pico/Debloat/Win11Debloat/Win11Debloat.ps1; do
+            grep -qxF "$f" list.txt || { echo "missing: $f"; exit 1; }
+            echo "ok: $f"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ultra-pico
+          path: Ultra-pico.iso
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    needs: [iso, pxe, pico]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # needed to create the release
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ultra*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish one release with all three
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ github.run_number }}" \
+            dist/Ultra.iso dist/Ultra-PXE.zip dist/Ultra-pico.iso \
+            -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Ultra v${{ github.run_number }}" \
+            --notes "Ultra.iso: attach next to the Windows ISO. Ultra-PXE.zip: unzip into the iVentoy folder. Ultra-pico.iso: the fast version with its apps. Ultra's large installers are not included."
