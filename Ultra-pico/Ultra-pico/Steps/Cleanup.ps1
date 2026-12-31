@@ -70,6 +70,15 @@ if (-not $Preview) {
 
 # Windows can bring the new Outlook back after sign-in: remove it once more, and its install order
 if (-not $Preview) {
+    # its taskbar pin first: the verb is only there while the app still is
+    try {
+        $apps = (New-Object -ComObject Shell.Application).NameSpace('shell:AppsFolder')
+        foreach ($item in @($apps.Items() | Where-Object Path -like 'Microsoft.OutlookForWindows_*')) {
+            foreach ($verb in @($item.Verbs() | Where-Object { $_.Name.Replace('&', '') -eq 'Unpin from taskbar' })) {
+                $verb.DoIt(); 'Unpinned Outlook from the taskbar'
+            }
+        }
+    } catch { "Could not unpin Outlook: $($_.Exception.Message)" }
     try {
         Get-AppxProvisionedPackage -Online | Where-Object DisplayName -eq 'Microsoft.OutlookForWindows' |
             Remove-AppxProvisionedPackage -Online -AllUsers | Out-Null

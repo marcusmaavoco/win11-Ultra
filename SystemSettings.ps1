@@ -16,6 +16,11 @@ $Machine = @(   # HKEY_LOCAL_MACHINE
     # no default taskbar pins (Edge, Store, Outlook, File Explorer): Ultra unlocks this again when it is done
     @{ Key = 'SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'StartLayoutFile'; Type = 'ExpandString'; Value = 'C:\Windows\Setup\Scripts\TaskbarLayout.xml' }
     @{ Key = 'SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'LockedStartLayout'; Type = 'DWord'; Value = 1 }
+    # new Outlook: no cloud-added taskbar pin (which installs it at sign-in), no install ordered by Windows Update,
+    # and marked as removed so that updates leave it out. Has to be in place before the first account exists
+    @{ Key = 'SOFTWARE\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableCloudOptimizedContent'; Type = 'DWord'; Value = 1 }
+    @{ Key = 'SOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe'; Name = 'BlockedOobeUpdaters'; Type = 'String'; Value = '["MS_Outlook"]' }
+    @{ Key = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Deprovisioned\Microsoft.OutlookForWindows_8wekyb3d8bbwe'; Name = ''; Type = 'String'; Value = '' }
     # @{ Key = 'SYSTEM\CurrentControlSet\Control\FileSystem'; Name = 'LongPathsEnabled'; Type = 'DWord'; Value = 1 }
 )
 $User = @(      # HKEY_CURRENT_USER
